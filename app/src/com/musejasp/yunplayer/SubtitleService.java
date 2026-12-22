@@ -41,7 +41,14 @@ public class SubtitleService extends Service {
     private static int lastStartId;
 
     /** 入队。已在队列/正在生成返回 false。 */
+    public static boolean isActive(String fileId) {
+        return fileId != null && (fileId.equals(runningId)
+                || QUEUED_IDS.contains(fileId));
+    }
+
     public static boolean enqueue(Context ctx, YunClient.Video video) {
+        // 边看边译正在生成同一视频时不重复入队整集任务
+        if (LiveSubtitle.isRunning(video.fileId)) return false;
         synchronized (LOCK) {
             if (video.fileId.equals(runningId)
                     || !QUEUED_IDS.add(video.fileId)) {

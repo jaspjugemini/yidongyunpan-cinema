@@ -26,7 +26,8 @@ import java.util.zip.ZipOutputStream;
  * 个人数据备份/恢复（zip）。
  *
  * 只带可恢复的个人数据：打星、播放进度、近期浏览、选定文件夹、媒体库缓存、
- * 字幕设置、已导入/生成的字幕与识别缓存、封面图与手动封面标记。
+ * 字幕设置、已导入/生成的字幕与识别缓存、封面图与手动封面标记、
+ * 视频精彩帧索引与缩略图。
  * 明确不带：移动云盘授权、百炼 API 密钥（换机后重新登录/填写）、
  * 播放缓存（体积大、可重新拉取）、识别模型（可重新下载）。
  *
@@ -36,12 +37,15 @@ import java.util.zip.ZipOutputStream;
  */
 public class Backup {
     static final String FORMAT = "yun139-player-backup";
-    static final int VERSION = 1;
+    static final int VERSION = 2; // v2 增加精彩帧，导入兼容 v1
 
     private static final long MAX_TOTAL_BYTES = 600L * 1024 * 1024;
     private static final long MAX_FILE_BYTES = 32L * 1024 * 1024;
     private static final long MAX_JSON_BYTES = 16L * 1024 * 1024;
     private static final int MAX_ENTRIES = 6000;
+    /** 精彩帧缩略图是 480px 小图，单张上限远小于字幕/封面。 */
+    private static final long MAX_HIGHLIGHT_BYTES = 2L * 1024 * 1024;
+    private static final int MAX_HIGHLIGHTS = 2000;
 
     public static class Summary {
         public int stars;
@@ -51,6 +55,7 @@ public class Backup {
         public int cueCaches;
         public int posters;
         public int mangaProgress;
+        public int highlights;
         public long bytes;
 
         public String describe() {
@@ -58,7 +63,9 @@ public class Backup {
                     + " 个、近期浏览 " + recents + " 个、字幕 " + subtitles
                     + " 个（识别缓存 " + cueCaches + " 个）、封面 " + posters + " 张"
                     + (mangaProgress > 0
-                            ? "、漫画进度 " + mangaProgress + " 部" : "");
+                            ? "、漫画进度 " + mangaProgress + " 部" : "")
+                    + (highlights > 0
+                            ? "、精彩帧 " + highlights + " 个" : "");
         }
     }
 
@@ -68,11 +75,14 @@ public class Backup {
         Summary summary = new Summary();
         JSONObject prefsJson = collectPrefs(ctx, summary);
         List<File> subtitleFiles = listFiles(new File(ctx.getFilesDir(), "subtitles"),
-                ".srt", ".cues.json");
+                ".srt", ".cues.json", ".coverage.json");
         List<File> posterFiles = listFiles(new File(ctx.getFilesDir(), "posters"), ".jpg");
+        List<File> highlightFiles = listFiles(
+                new File(ctx.getFilesDir(), "highlights"), ".jpg");
+        summary.highlights = highlightFiles.size();
         for (File f : subtitleFiles) {
             if (f.getName().endsWith(".cues.json")) summary.cueCaches++;
-            else summary.subtitles++;
+            else if (!f.getName().endsWith(".coverage.json")) summary.subtitles++;
         }
         summary.posters = posterFiles.size();
 
@@ -86,6 +96,7 @@ public class Backup {
         manifest.put("subtitles", summary.subtitles);
         manifest.put("cueCaches", summary.cueCaches);
         manifest.put("posters", summary.posters);
+        manifest.put("highlights", summary.highlights);
 
         CountingOutputStream counting = new CountingOutputStream(rawOut);
         try (ZipOutputStream zip = new ZipOutputStream(counting)) {
@@ -98,6 +109,9 @@ public class Backup {
             }
             for (File f : posterFiles) {
                 writeFileEntry(zip, "posters/" + f.getName(), f);
+            }
+            for (File f : highlightFiles) {
+                writeFileEntry(zip, "highlights/" + f.getName(), f);
             }
             zip.finish();
         }
@@ -128,6 +142,9 @@ public class Backup {
                     && value instanceof String) {
                 out.put(key, value);
                 summary.mangaProgress++;
+            } else if (key.equals("highlights_index")
+                    && value instanceof String) {
+                out.put(key, value);
             } else if (key.startsWith("novel_cover_off_")
                     && value instanceof Integer) {
                 out.put(key, value);
@@ -175,6 +192,7 @@ public class Backup {
             JSONObject prefsJson = null;
             List<File> stagedSubtitles = new ArrayList<>();
             List<File> stagedPosters = new ArrayList<>();
+            List<File> stagedHighlights = new ArrayList<>();
             long total = 0;
             int entries = 0;
             Set<String> seen = new HashSet<>();
@@ -196,8 +214,11 @@ public class Backup {
                         throw new Exception("备份包包含不允许的文件：" + name);
                     }
                     boolean isJson = name.endsWith(".json")
-                            && !name.endsWith(".cues.json");
-                    long cap = isJson ? MAX_JSON_BYTES : MAX_FILE_BYTES;
+                            && !name.endsWith(".cues.json")
+                            && !name.endsWith(".coverage.json");
+                    long cap = isJson ? MAX_JSON_BYTES
+                            : name.startsWith("highlights/")
+                                    ? MAX_HIGHLIGHT_BYTES : MAX_FILE_BYTES;
                     ByteArrayOutputStream memory = isJson
                             ? new ByteArrayOutputStream() : null;
                     File target = null;
@@ -236,6 +257,8 @@ public class Backup {
                         stagedSubtitles.add(target);
                     } else if (name.startsWith("posters/")) {
                         stagedPosters.add(target);
+                    } else if (name.startsWith("highlights/")) {
+                        stagedHighlights.add(target);
                     }
                     zip.closeEntry();
                 }
@@ -258,11 +281,23 @@ public class Backup {
             summary.subtitles = countSuffix(stagedSubtitles, ".srt");
             summary.cueCaches = countSuffix(stagedSubtitles, ".cues.json");
             summary.posters = stagedPosters.size();
+            if (stagedHighlights.size() > MAX_HIGHLIGHTS) {
+                throw new Exception("备份包精彩帧过多，已拒绝恢复");
+            }
+            for (File f : stagedHighlights) {
+                if (!isJpegFile(f)) {
+                    throw new Exception("备份包精彩帧缩略图不合法："
+                            + f.getName());
+                }
+            }
+            summary.highlights = stagedHighlights.size();
             summary.bytes = total;
 
             // 文件落位（同名覆盖），最后才提交 prefs
             moveInto(stagedSubtitles, new File(ctx.getFilesDir(), "subtitles"));
             moveInto(stagedPosters, new File(ctx.getFilesDir(), "posters"));
+            moveInto(stagedHighlights,
+                    new File(ctx.getFilesDir(), "highlights"));
             if (!editor.commit()) throw new Exception("恢复设置时写入失败");
             return summary;
         } finally {
@@ -292,6 +327,46 @@ public class Backup {
                 if (v <= 0) throw badValue(key);
                 editor.putLong(key, v);
                 summary.recents++;
+            } else if (key.equals("highlights_index")) {
+                String v = json.optString(key, null);
+                if (v == null || v.length() > 2000000) throw badValue(key);
+                JSONArray arr;
+                try {
+                    arr = new JSONArray(v);
+                } catch (Exception e) {
+                    throw badValue(key);
+                }
+                if (arr.length() > MAX_HIGHLIGHTS) throw badValue(key);
+                for (int j = 0; j < arr.length(); j++) {
+                    JSONObject o = arr.optJSONObject(j);
+                    if (o == null) throw badValue(key);
+                    if (!isSha1Name(o.optString("id", ""), "")) {
+                        throw badValue(key);
+                    }
+                    String fid = o.optString("fileId", "");
+                    String nm = o.optString("name", "");
+                    if (fid.isEmpty() || fid.length() > 512
+                            || nm.length() > 512
+                            || hasControlChar(fid) || hasControlChar(nm)) {
+                        throw badValue(key);
+                    }
+                    Object pos = o.opt("posMs");
+                    Object created = o.opt("createdAt");
+                    Object size = o.opt("size");
+                    if (!(pos instanceof Number)
+                            || !(created instanceof Number)
+                            || (size != null && !(size instanceof Number))) {
+                        throw badValue(key);
+                    }
+                    long posMs = ((Number) pos).longValue();
+                    if (posMs < 0 || posMs > 7L * 24 * 3600 * 1000
+                            || ((Number) created).longValue() <= 0
+                            || (size != null
+                                    && ((Number) size).longValue() < -1)) {
+                        throw badValue(key);
+                    }
+                }
+                editor.putString(key, v);
             } else if (key.equals("manual_posters")) {
                 JSONArray arr = json.optJSONArray(key);
                 if (arr == null) throw badValue(key);
@@ -446,10 +521,15 @@ public class Backup {
         if (name.equals("manifest.json") || name.equals("prefs.json")) return true;
         if (name.startsWith("subtitles/")) {
             String base = name.substring("subtitles/".length());
-            return isSha1Name(base, ".srt") || isSha1Name(base, ".cues.json");
+            return isSha1Name(base, ".srt") || isSha1Name(base, ".cues.json")
+                    || isSha1Name(base, ".coverage.json");
         }
         if (name.startsWith("posters/")) {
             return isSha1Name(name.substring("posters/".length()), ".jpg");
+        }
+        if (name.startsWith("highlights/")) {
+            return isSha1Name(
+                    name.substring("highlights/".length()), ".jpg");
         }
         return false;
     }
@@ -476,8 +556,8 @@ public class Backup {
             if (!f.isFile() || f.length() == 0) continue;
             for (String suffix : suffixes) {
                 if (f.getName().endsWith(suffix)
-                        && isAllowedEntry((suffix.equals(".jpg") ? "posters/"
-                        : "subtitles/") + f.getName())) {
+                        && isAllowedEntry(entryPrefix(dir, suffix)
+                                + f.getName())) {
                     out.add(f);
                     break;
                 }
@@ -485,6 +565,27 @@ public class Backup {
         }
         out.sort((a, b) -> a.getName().compareTo(b.getName()));
         return out;
+    }
+
+    private static String entryPrefix(File dir, String suffix) {
+        if ("highlights".equals(dir.getName())) return "highlights/";
+        return suffix.equals(".jpg") ? "posters/" : "subtitles/";
+    }
+
+    private static boolean hasControlChar(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) < 0x20) return true;
+        }
+        return false;
+    }
+
+    /** 精彩帧缩略图必须是真 JPEG（FF D8 开头），挡住改名塞任意文件。 */
+    private static boolean isJpegFile(File f) {
+        try (FileInputStream in = new FileInputStream(f)) {
+            return in.read() == 0xFF && in.read() == 0xD8;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static int countSuffix(List<File> files, String suffix) {

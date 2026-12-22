@@ -77,10 +77,32 @@ public class AutoSubtitle {
                                String apiKey, AudioExport.Progress progress)
             throws Exception {
         List<Cue> cues = loadCueCache(ctx, video.fileId);
-        if (cues == null) {
+        if (cues != null && !coverageComplete(ctx, video)) {
+            // 边看边译留下的部分缓存：整集生成要补齐，不能当已完成。
+            // 重新识别整片（本地免费），已译条目按时间+原文复用不重复收费。
+            ensureModel(ctx, progress);
+            List<Cue> fresh = recognize(ctx, client, video, progress);
+            java.util.Map<String, String> translated = new java.util.HashMap<>();
+            for (Cue old : cues) {
+                if (!old.chinese.isEmpty()) {
+                    translated.put(old.startMs / 500 + "|" + old.original,
+                            old.chinese);
+                }
+            }
+            for (Cue cue : fresh) {
+                String zh = translated.get(cue.startMs / 500 + "|" + cue.original);
+                if (zh != null) cue.chinese = zh;
+            }
+            cues = fresh;
+            saveCueCache(ctx, video.fileId, cues);
+            addCoverage(ctx, video.fileId, 0,
+                    video.durationMs > 0 ? video.durationMs : maxCueEnd(cues));
+        } else if (cues == null) {
             ensureModel(ctx, progress);
             cues = recognize(ctx, client, video, progress);
             saveCueCache(ctx, video.fileId, cues);
+            addCoverage(ctx, video.fileId, 0,
+                    video.durationMs > 0 ? video.durationMs : maxCueEnd(cues));
         } else {
             progress.onProgress(90, "已有识别结果（" + cues.size()
                     + " 条），跳过识别直接翻译");
@@ -97,7 +119,7 @@ public class AutoSubtitle {
     }
 
     // ---------- 模型下载 ----------
-    private static void ensureModel(Context ctx, AudioExport.Progress progress)
+    static void ensureModel(Context ctx, AudioExport.Progress progress)
             throws Exception {
         if (modelReady(ctx)) return;
         File dir = modelDir(ctx);
@@ -256,7 +278,8 @@ public class AutoSubtitle {
         Vad vad = new Vad(vadConfig);
         List<Cue> cues = new ArrayList<>();
         try {
-            decodeAndRecognize(client, video, recognizer, vad, cues, progress);
+            decodeAndRecognize(client, video, recognizer, vad, cues, progress,
+                    0, Long.MAX_VALUE, null);
         } finally {
             vad.release();
             recognizer.release();
@@ -264,10 +287,14 @@ public class AutoSubtitle {
         return cues;
     }
 
+    interface CancelCheck { boolean cancelled(); }
+
     private static void decodeAndRecognize(YunClient client, YunClient.Video video,
                                            OfflineRecognizer recognizer, Vad vad,
                                            List<Cue> cues,
-                                           AudioExport.Progress progress)
+                                           AudioExport.Progress progress,
+                                           long rangeStartMs, long rangeEndMs,
+                                           CancelCheck cancel)
             throws Exception {
         String url = client.downloadUrls(video.fileId).get(0);
         CacheDataSource source = new CacheDataSource(url, video.fileId, video.name,
@@ -295,6 +322,11 @@ public class AutoSubtitle {
             }
             if (audioTrack < 0) throw new Exception("这个视频没有音轨");
             extractor.selectTrack(audioTrack);
+            if (rangeStartMs > 0) {
+                extractor.seekTo(rangeStartMs * 1000L,
+                        MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+            }
+            vad.reset();
             long durationUs = inputFormat.containsKey(MediaFormat.KEY_DURATION)
                     ? inputFormat.getLong(MediaFormat.KEY_DURATION)
                     : video.durationMs * 1000L;
@@ -314,13 +346,19 @@ public class AutoSubtitle {
             boolean outputDone = false;
             int lastPercent = -1;
             long startedAt = System.currentTimeMillis();
+            long baseMs = -1; // 第一帧喂给 VAD 的音频在片中的时间
             while (!outputDone) {
-                if (progress.isCancelled()) throw new Exception("已取消");
+                if (progress.isCancelled()
+                        || (cancel != null && cancel.cancelled())) {
+                    throw new Exception("已取消");
+                }
                 if (!inputDone) {
                     int inIndex = decoder.dequeueInputBuffer(0);
                     if (inIndex >= 0) {
                         ByteBuffer inBuf = decoder.getInputBuffer(inIndex);
-                        int size = extractor.readSampleData(inBuf, 0);
+                        long sampleMs = extractor.getSampleTime() / 1000L;
+                        int size = sampleMs > rangeEndMs + 2000 ? -1
+                                : extractor.readSampleData(inBuf, 0);
                         if (size < 0) {
                             decoder.queueInputBuffer(inIndex, 0, 0, 0,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
@@ -351,12 +389,35 @@ public class AutoSubtitle {
                         outputDone = true;
                     }
                     ByteBuffer outBuf = decoder.getOutputBuffer(outIndex);
+                    long frameStartMs = info.presentationTimeUs / 1000L;
+                    if (frameStartMs >= rangeEndMs && rangeEndMs != Long.MAX_VALUE) {
+                        outputDone = true;
+                        decoder.releaseOutputBuffer(outIndex, false);
+                        break;
+                    }
                     if (outBuf != null && info.size > 0) {
                         outBuf.position(info.offset);
                         outBuf.limit(info.offset + info.size);
                         int frames = info.size / 2 / inChannels;
-                        float[] mono = new float[frames];
-                        for (int i = 0; i < frames; i++) {
+                        long frameDurMs = inRate > 0
+                                ? frames * 1000L / inRate : 0;
+                        if (frameStartMs + frameDurMs <= rangeStartMs) {
+                            decoder.releaseOutputBuffer(outIndex, false);
+                            continue;
+                        }
+                        int skipFrames = 0;
+                        if (frameStartMs < rangeStartMs && inRate > 0) {
+                            skipFrames = (int) Math.min(frames,
+                                    (rangeStartMs - frameStartMs) * inRate / 1000);
+                        }
+                        if (baseMs < 0) {
+                            baseMs = Math.max(frameStartMs, rangeStartMs);
+                        }
+                        float[] mono = new float[frames - skipFrames];
+                        for (int i = 0; i < skipFrames; i++) {
+                            for (int c = 0; c < inChannels; c++) outBuf.getShort();
+                        }
+                        for (int i = 0; i < mono.length; i++) {
                             int sum = 0;
                             for (int c = 0; c < inChannels; c++) {
                                 sum += outBuf.getShort();
@@ -374,7 +435,7 @@ public class AutoSubtitle {
                             if (vadFilled == 512) {
                                 vad.acceptWaveform(vadBuffer.clone());
                                 vadFilled = 0;
-                                drainVad(recognizer, vad, cues);
+                                drainVad(recognizer, vad, cues, Math.max(0, baseMs));
                             }
                         }
                     }
@@ -387,7 +448,7 @@ public class AutoSubtitle {
                 vad.acceptWaveform(tail);
             }
             vad.flush();
-            drainVad(recognizer, vad, cues);
+            drainVad(recognizer, vad, cues, Math.max(0, baseMs));
         } finally {
             if (decoder != null) {
                 try { decoder.stop(); } catch (Exception ignored) {}
@@ -398,7 +459,8 @@ public class AutoSubtitle {
         }
     }
 
-    private static void drainVad(OfflineRecognizer recognizer, Vad vad, List<Cue> cues) {
+    private static void drainVad(OfflineRecognizer recognizer, Vad vad,
+                                 List<Cue> cues, long baseMs) {
         while (!vad.empty()) {
             SpeechSegment segment = vad.front();
             vad.pop();
@@ -411,7 +473,7 @@ public class AutoSubtitle {
                 String text = cleanText(recognizer.getResult(stream).getText());
                 if (text.isEmpty()) continue;
                 Cue cue = new Cue();
-                cue.startMs = segment.getStart() * 1000L / 16000L;
+                cue.startMs = baseMs + segment.getStart() * 1000L / 16000L;
                 cue.endMs = cue.startMs + samples.length * 1000L / 16000L;
                 cue.original = text;
                 cues.add(cue);
@@ -460,7 +522,7 @@ public class AutoSubtitle {
     }
 
     // ---------- 百炼翻译（只传文本） ----------
-    private static void translate(List<Cue> cues, String apiKey,
+    static void translate(List<Cue> cues, String apiKey,
                                   AudioExport.Progress progress) throws Exception {
         List<Cue> pending = new ArrayList<>();
         for (Cue cue : cues) {
@@ -586,7 +648,7 @@ public class AutoSubtitle {
                 srt.getName().replace(".srt", ".cues.json"));
     }
 
-    private static List<Cue> loadCueCache(Context ctx, String fileId) {
+    static List<Cue> loadCueCache(Context ctx, String fileId) {
         try {
             File file = cueCacheFile(ctx, fileId);
             if (!file.exists()) return null;
@@ -692,5 +754,178 @@ public class AutoSubtitle {
         long s = ms % 60000 / 1000;
         long milli = ms % 1000;
         return String.format(Locale.US, "%02d:%02d:%02d,%03d", h, m, s, milli);
+    }
+
+    // ---------- 边看边译：分段识别会话（模型只加载一次） ----------
+    static class Session {
+        private final OfflineRecognizer recognizer;
+        private final Vad vad;
+
+        Session(Context ctx) {
+            File dir = modelDir(ctx);
+            OfflineRecognizerConfig config = new OfflineRecognizerConfig();
+            config.getModelConfig().getSenseVoice().setModel(
+                    new File(dir, "model.int8.onnx").getAbsolutePath());
+            config.getModelConfig().getSenseVoice().setLanguage("");
+            config.getModelConfig().getSenseVoice()
+                    .setUseInverseTextNormalization(true);
+            config.getModelConfig().setTokens(
+                    new File(dir, "tokens.txt").getAbsolutePath());
+            // 播放中抢 CPU 会卡画面，边看边译用 3 线程
+            config.getModelConfig().setNumThreads(3);
+            config.getModelConfig().setProvider("cpu");
+            VadModelConfig vadConfig = new VadModelConfig();
+            vadConfig.getSileroVadModelConfig().setModel(
+                    new File(dir, "silero_vad.onnx").getAbsolutePath());
+            vadConfig.getSileroVadModelConfig().setThreshold(0.5f);
+            vadConfig.getSileroVadModelConfig().setMinSilenceDuration(0.5f);
+            vadConfig.getSileroVadModelConfig().setMinSpeechDuration(0.25f);
+            vadConfig.getSileroVadModelConfig().setWindowSize(512);
+            vadConfig.getSileroVadModelConfig().setMaxSpeechDuration(20f);
+            vadConfig.setSampleRate(16000);
+            vadConfig.setNumThreads(1);
+            recognizer = new OfflineRecognizer(config);
+            vad = new Vad(vadConfig);
+        }
+
+        List<Cue> recognizeRange(YunClient client, YunClient.Video video,
+                                 long startMs, long endMs, CancelCheck cancel)
+                throws Exception {
+            List<Cue> cues = new ArrayList<>();
+            AudioExport.Progress noop = new AudioExport.Progress() {
+                @Override public void onProgress(int p, String m) {}
+                @Override public boolean isCancelled() {
+                    return cancel != null && cancel.cancelled();
+                }
+            };
+            decodeAndRecognize(client, video, recognizer, vad, cues, noop,
+                    startMs, endMs, cancel);
+            cues.removeIf(c -> c.startMs < startMs - 1000 || c.startMs >= endMs);
+            cues.sort((a, b) -> Long.compare(a.startMs, b.startMs));
+            return cues;
+        }
+
+        void close() {
+            try { vad.release(); } catch (Exception ignored) {}
+            try { recognizer.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    // ---------- 覆盖区间（哪些时间段已生成，落盘复用） ----------
+    private static final Object MERGE_LOCK = new Object();
+
+    private static File coverageFile(Context ctx, String fileId) {
+        File srt = Subtitles.subtitleFile(ctx, fileId);
+        return new File(srt.getParentFile(),
+                srt.getName().replace(".srt", ".coverage.json"));
+    }
+
+    static boolean hasCueCache(Context ctx, String fileId) {
+        return cueCacheFile(ctx, fileId).exists();
+    }
+
+    static boolean hasCoverage(Context ctx, String fileId) {
+        return coverageFile(ctx, fileId).exists();
+    }
+
+    static long maxCueEnd(List<Cue> cues) {
+        long max = 0;
+        for (Cue c : cues) max = Math.max(max, c.endMs);
+        return max;
+    }
+
+    /** 返回 [[startMs,endMs],...]，已合并排序。 */
+    static List<long[]> loadCoverage(Context ctx, String fileId) {
+        List<long[]> out = new ArrayList<>();
+        try {
+            File file = coverageFile(ctx, fileId);
+            if (!file.exists()) {
+                // 旧版整集生成的缓存没有覆盖文件：按已有条目推断
+                List<Cue> cues = loadCueCache(ctx, fileId);
+                if (cues != null && !cues.isEmpty()) {
+                    out.add(new long[]{0, maxCueEnd(cues)});
+                }
+                return out;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(file), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+            }
+            JSONArray array = new JSONArray(sb.toString());
+            for (int i = 0; i < array.length(); i++) {
+                JSONArray pair = array.getJSONArray(i);
+                out.add(new long[]{pair.getLong(0), pair.getLong(1)});
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    static void addCoverage(Context ctx, String fileId, long startMs, long endMs) {
+        synchronized (MERGE_LOCK) {
+            List<long[]> intervals = loadCoverage(ctx, fileId);
+            intervals.add(new long[]{startMs, endMs});
+            intervals.sort((a, b) -> Long.compare(a[0], b[0]));
+            List<long[]> merged = new ArrayList<>();
+            for (long[] iv : intervals) {
+                if (!merged.isEmpty()
+                        && iv[0] <= merged.get(merged.size() - 1)[1] + 2000) {
+                    merged.get(merged.size() - 1)[1] = Math.max(
+                            merged.get(merged.size() - 1)[1], iv[1]);
+                } else {
+                    merged.add(new long[]{iv[0], iv[1]});
+                }
+            }
+            try {
+                JSONArray array = new JSONArray();
+                for (long[] iv : merged) {
+                    JSONArray pair = new JSONArray();
+                    pair.put(iv[0]);
+                    pair.put(iv[1]);
+                    array.put(pair);
+                }
+                File target = coverageFile(ctx, fileId);
+                File tmp = new File(target.getParentFile(),
+                        target.getName() + ".tmp");
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(array.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                if (target.exists()) target.delete();
+                tmp.renameTo(target);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** pos 所在覆盖区间的右端（生成前沿）；不在覆盖内返回 -1。 */
+    static long frontierFrom(List<long[]> intervals, long posMs) {
+        for (long[] iv : intervals) {
+            if (posMs >= iv[0] - 2000 && posMs <= iv[1]) return iv[1];
+        }
+        return -1;
+    }
+
+    static boolean coverageComplete(Context ctx, YunClient.Video video) {
+        List<long[]> intervals = loadCoverage(ctx, video.fileId);
+        if (intervals.isEmpty() || intervals.get(0)[0] > 2000) return false;
+        long end = intervals.get(0)[1];
+        return video.durationMs <= 0 || end >= video.durationMs - 5000;
+    }
+
+    /** 合并一段新字幕进缓存并重写 .srt（播放器靠 mtime 热加载）。 */
+    static void mergeChunk(Context ctx, String fileId, long rangeStartMs,
+                           long rangeEndMs, List<Cue> newCues) throws Exception {
+        synchronized (MERGE_LOCK) {
+            List<Cue> all = loadCueCache(ctx, fileId);
+            if (all == null) all = new ArrayList<>();
+            all.removeIf(c -> c.startMs >= rangeStartMs && c.startMs < rangeEndMs);
+            all.addAll(newCues);
+            all.sort((a, b) -> Long.compare(a.startMs, b.startMs));
+            saveCueCache(ctx, fileId, all);
+            writeSrt(ctx, fileId, all);
+        }
+        addCoverage(ctx, fileId, rangeStartMs, rangeEndMs);
     }
 }

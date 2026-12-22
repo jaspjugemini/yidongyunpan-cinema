@@ -302,6 +302,122 @@ public class YunClient {
         return videos;
     }
 
+    public static class ScanResult {
+        public final List<Video> videos = new ArrayList<>();
+        public int listedFolders = 0;
+        public int skippedFolders = 0;
+    }
+
+    /**
+     * 增量扫描：根目录永远列，子文件夹指纹（名称/updatedAt/size）
+     * 与快照一致且快照在可信期内就跳过深入、复用快照条目；
+     * 其余重新列目录，删除/改名据此反映。分页重叠已在 listFolder
+     * 按 fileId 去重，这里再按 fileId 全局去重。
+     * 任何一层列目录失败都抛异常：调用方必须丢弃 newStore、
+     * 保留旧列表，绝不能把失败当成「已删除」。
+     */
+    public ScanResult scanVideosIncremental(List<String[]> roots,
+            ScanCache.Store oldStore, ScanCache.Store newStore,
+            boolean forceFull, ScanCallback callback) throws Exception {
+        ScanResult result = new ScanResult();
+        Set<String> seenVideos = new HashSet<>();
+        Set<String> visited = new HashSet<>();
+        // 队列项：{folderId, path, mode, entryName, entryUpdatedAt, entrySize}
+        ArrayDeque<String[]> queue = new ArrayDeque<>();
+        for (String[] root : roots) {
+            if (visited.add(root[0] + "|" + root[2])) {
+                queue.add(new String[]{root[0], root[1], root[2],
+                        null, null, "0"});
+            }
+        }
+        int foldersDone = 0;
+        while (!queue.isEmpty()) {
+            String[] cur = queue.poll();
+            String folderId = cur[0];
+            String path = cur[1];
+            String mode = cur[2];
+            String entryName = cur[3];
+            String entryUpdatedAt = cur[4];
+            long entrySize = 0;
+            try {
+                entrySize = Long.parseLong(cur[5]);
+            } catch (Exception ignored) {
+            }
+            ScanCache.Snap snap = oldStore.get(folderId);
+            if (!forceFull && entryName != null
+                    && ScanCache.fingerprintMatches(snap, entryName,
+                            entryUpdatedAt, entrySize, mode, 0)) {
+                // 指纹未变：复用直属视频（路径按当前祖先重算，
+                // 祖先改名也能跟上），子文件夹按快照清单继续核对
+                result.skippedFolders++;
+                newStore.put(snap);
+                for (int i = 0; i < snap.items.length(); i++) {
+                    Video v = Video.fromJson(snap.items.getJSONObject(i));
+                    if (!v.fileId.isEmpty() && seenVideos.add(v.fileId)) {
+                        v.path = path.isEmpty() ? v.name
+                                : path + "/" + v.name;
+                        result.videos.add(v);
+                    }
+                }
+                if (!"direct".equals(mode)) {
+                    for (Entry sub : snap.subs) {
+                        if (visited.add(sub.fileId + "|" + mode)) {
+                            queue.add(new String[]{sub.fileId,
+                                    path.isEmpty() ? sub.name
+                                            : path + "/" + sub.name,
+                                    mode, sub.name,
+                                    sub.updatedAt == null ? ""
+                                            : sub.updatedAt,
+                                    String.valueOf(sub.size)});
+                        }
+                    }
+                }
+                foldersDone++;
+                if (callback != null) {
+                    callback.onProgress(foldersDone,
+                            result.videos.size(), path);
+                }
+                continue;
+            }
+            List<Entry> entries = listFolder(folderId);
+            result.listedFolders++;
+            foldersDone++;
+            ScanCache.Snap fresh = new ScanCache.Snap();
+            fresh.folderId = folderId;
+            fresh.name = entryName == null ? path : entryName;
+            fresh.updatedAt = entryUpdatedAt == null ? "" : entryUpdatedAt;
+            fresh.size = entrySize;
+            fresh.mode = mode;
+            fresh.depth = 0;
+            fresh.childCount = entries.size();
+            fresh.childHash = ScanCache.childHash(entries);
+            fresh.listedAt = System.currentTimeMillis();
+            for (Entry e : entries) {
+                String childPath = path.isEmpty() ? e.name
+                        : path + "/" + e.name;
+                if (e.folder) {
+                    fresh.subs.add(e);
+                    if (!"direct".equals(mode)
+                            && visited.add(e.fileId + "|" + mode)) {
+                        queue.add(new String[]{e.fileId, childPath, mode,
+                                e.name,
+                                e.updatedAt == null ? "" : e.updatedAt,
+                                String.valueOf(e.size)});
+                    }
+                } else if (isImportableVideo(e)) {
+                    Video v = toVideo(e, childPath);
+                    fresh.items.put(v.toJson());
+                    if (seenVideos.add(e.fileId)) result.videos.add(v);
+                }
+            }
+            newStore.put(fresh);
+            if (callback != null) {
+                callback.onProgress(foldersDone, result.videos.size(), path);
+            }
+        }
+        return result;
+    }
+
     private void collectDirect(String folderId, String folderPath,
                                List<Video> videos, Set<String> seenVideos) throws Exception {
         for (Entry e : listFolder(folderId)) {

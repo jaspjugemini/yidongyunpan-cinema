@@ -62,17 +62,21 @@ public class MainActivity extends Activity {
     /** 排序：0 默认(名称) 1 星级 2 最近浏览 3 只看打星 */
     private int sortMode = 0;
     private final java.util.List<Button> sortBtns = new java.util.ArrayList<>();
-    private final ExecutorService posterExecutor = Executors.newFixedThreadPool(10);
-    private final AtomicInteger postersDone = new AtomicInteger(0);
-    private final AtomicInteger postersTotal = new AtomicInteger(0);
+    /** 封面队列：可见区优先、不可见限并发，不抢播放打开的通道。 */
+    private final PriorityTasks posterTasks =
+            new PriorityTasks(6, 2, "poster");
+    private final java.util.Set<String> visiblePosterIds =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> nearPosterIds =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final AtomicInteger postersPending = new AtomicInteger(0);
     private final AtomicInteger postersFailed = new AtomicInteger(0);
     private volatile String lastPosterError = "";
-    private final AtomicInteger posterGeneration = new AtomicInteger(0);
-    private final java.util.Set<String> postersInProgress =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
     // 文件夹选择：key = fileId 或 fileId+"|direct"，value = {fileId, path, mode}
     private final Map<String, String[]> selectedFolders = new LinkedHashMap<>();
+    private boolean folderPickerOpen = false;
+    private final Map<String, String[]> pickerSnapshot = new LinkedHashMap<>();
     private final ArrayDeque<String[]> folderStack = new ArrayDeque<>();
     private String pickerFolderId = "/";
     private String pickerPath = "";
@@ -87,6 +91,8 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         VideoCache.init(this);
+        // 本地朗读已移除：自动清理旧版下载的模型，释放约140MB
+        new Thread(() -> NovelTts.cleanupLocalModel(this)).start();
         android.content.SharedPreferences prefs =
                 getSharedPreferences("yunplayer", MODE_PRIVATE);
         if (prefs.getInt("poster_fail_version", 0) != 15) {
@@ -236,7 +242,9 @@ public class MainActivity extends Activity {
                             + " 个），可以去看别的视频，进度在通知栏"
                     : "已开始后台生成，可以去看别的视频，进度在通知栏");
         } else {
-            toast("这个视频正在生成或已在队列里，进度在通知栏");
+            toast(LiveSubtitle.isRunning(video.fileId)
+                    ? "这个视频正在边看边译，不用重复生成"
+                    : "这个视频正在生成或已在队列里，进度在通知栏");
         }
     }
 
@@ -474,6 +482,11 @@ public class MainActivity extends Activity {
 
     // ---------------- 文件夹选择 ----------------
     private void showFolderPicker() {
+        folderPickerOpen = true;
+        pickerSnapshot.clear();
+        for (Map.Entry<String, String[]> e : selectedFolders.entrySet()) {
+            pickerSnapshot.put(e.getKey(), e.getValue().clone());
+        }
         folderStack.clear();
         pickerFolderId = "/";
         pickerPath = "";
@@ -483,8 +496,16 @@ public class MainActivity extends Activity {
         root.setBackground(Ui.pageBackground());
         root.setPadding(dp(14), dp(18), dp(14), dp(12));
 
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button backBtn = smallButton("‹ 返回");
+        backBtn.setOnClickListener(v -> exitFolderPicker());
+        titleRow.addView(backBtn);
         TextView title = text("选择要载入的文件夹", 22, TEXT, true);
-        root.addView(title);
+        title.setPadding(dp(10), 0, 0, 0);
+        titleRow.addView(title);
+        root.addView(titleRow);
         TextView hint = text("勾选文件夹后，只载入这些文件夹里的视频（含子文件夹）。"
                 + "点文件夹名右边的「进入」可以选更深一层。小于 10MB 的视频会自动过滤。", 13, MUTED, false);
         hint.setPadding(0, dp(6), 0, dp(10));
@@ -547,6 +568,7 @@ public class MainActivity extends Activity {
                 toast("先勾选至少一个文件夹");
                 return;
             }
+            folderPickerOpen = false;
             saveSelectedFolders();
             showLibraryScreen();
             scanLibrary();
@@ -555,6 +577,17 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         loadPickerFolder();
+    }
+
+    /** 未确认就返回：恢复打开选择页之前的已选文件夹，回海报墙。 */
+    private void exitFolderPicker() {
+        folderPickerOpen = false;
+        selectedFolders.clear();
+        for (Map.Entry<String, String[]> e : pickerSnapshot.entrySet()) {
+            selectedFolders.put(e.getKey(), e.getValue().clone());
+        }
+        showLibraryScreen();
+        applyFilter();
     }
 
     private void loadPickerFolder() {
@@ -759,15 +792,34 @@ public class MainActivity extends Activity {
         actionsLp.topMargin = dp(12);
         header.addView(actionsScroll, actionsLp);
         Ui.fadeSlideIn(header, 0);
+        Button randomBtn = smallButton("🎲 随机");
+        randomBtn.setOnClickListener(v -> showRandomVideo());
+        { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT);
+            lp.leftMargin = 0;
+            actionsRow.addView(randomBtn, lp); }
+        Button framesBtn = smallButton("✦ 精彩帧");
+        framesBtn.setOnClickListener(v -> showAllHighlights());
+        { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT);
+            lp.leftMargin = dp(8);
+            actionsRow.addView(framesBtn, lp); }
         Button foldersBtn = smallButton("选文件夹");
         foldersBtn.setOnClickListener(v -> showFolderPicker());
         { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.MATCH_PARENT);
-            lp.leftMargin = 0;
+            lp.leftMargin = dp(8);
             actionsRow.addView(foldersBtn, lp); }
         Button refreshBtn = smallButton("刷新");
-        refreshBtn.setOnClickListener(v -> scanLibrary());
+        refreshBtn.setOnClickListener(v -> scanLibrary(false));
+        refreshBtn.setOnLongClickListener(v -> {
+            toast("全量刷新：逐个文件夹重新核对");
+            scanLibrary(true);
+            return true;
+        });
         { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.MATCH_PARENT);
@@ -868,6 +920,17 @@ public class MainActivity extends Activity {
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         adapter = new VideoAdapter();
         grid.setAdapter(adapter);
+        grid.setOnScrollListener(new android.widget.AbsListView
+                .OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(
+                    android.widget.AbsListView view, int state) { }
+            @Override
+            public void onScroll(android.widget.AbsListView view,
+                    int first, int visibleCount, int total) {
+                updateVisiblePosters(first, visibleCount);
+            }
+        });
         grid.post(() -> grid.setSelectionFromTop(gridScrollPos,
                 gridScrollOffset));
         grid.setOnItemClickListener((parent, view, position, id) -> {
@@ -907,7 +970,7 @@ public class MainActivity extends Activity {
                             AuthStore.clearManualPoster(this, video.fileId);
                             Posters.posterFile(this, video.fileId).delete();
                             adapter.notifyDataSetChanged();
-                            generatePoster(video, true, posterGeneration.get());
+                            enqueuePoster(video, true);
                         } else if (which == 2) {
                             pendingSubtitleVideo = video;
                             Intent intent = new Intent(
@@ -1170,6 +1233,17 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (folderPickerOpen) {
+            if (!folderStack.isEmpty()) {
+                String[] parent = folderStack.pop();
+                pickerFolderId = parent[0];
+                pickerPath = parent[1];
+                loadPickerFolder();
+            } else {
+                exitFolderPicker();
+            }
+            return;
+        }
         if (pager != null && pager.isShown()) {
             if (currentTab == 1 && mangaPage != null
                     && mangaPage.handleBack()) {
@@ -1188,6 +1262,59 @@ public class MainActivity extends Activity {
     }
 
     /** 数据：播放缓存管理 + 个人数据备份/恢复。 */
+    /** 随机来一部（视频）：优先无播放进度的，没有未看再全库抽。 */
+    private void showRandomVideo() {
+        List<YunClient.Video> unread = new ArrayList<>();
+        for (YunClient.Video v : allVideos) {
+            if (AuthStore.loadPosition(this, v.fileId) <= 0) unread.add(v);
+        }
+        boolean preferUnread = !unread.isEmpty();
+        List<YunClient.Video> pool = preferUnread ? unread : allVideos;
+        List<RandomPicker.Candidate> candidates = new ArrayList<>();
+        for (YunClient.Video v : pool) {
+            final YunClient.Video video = v;
+            candidates.add(new RandomPicker.Candidate(
+                    video.fileId,
+                    stripExtension(video.name),
+                    (preferUnread ? "未看" : "已看过")
+                            + (video.path == null || video.path.isEmpty()
+                                    ? "" : " · " + video.path),
+                    cover -> {
+                        Bitmap poster = cachedPoster(video.fileId);
+                        if (poster != null) cover.setImageBitmap(poster);
+                    },
+                    () -> openVideo(video, -1)));
+        }
+        RandomPicker.show(this, "🎲 随机来一部", "random_last_video",
+                preferUnread
+                        ? "未看优先 · 共 " + unread.size() + " 部未看"
+                        : "都看过了，从全库 " + pool.size() + " 部里抽",
+                candidates);
+    }
+
+    private void openVideo(YunClient.Video video, int startMs) {
+        Intent intent = new Intent(this, PlayerActivity.class);
+        intent.putExtra("fileId", video.fileId);
+        intent.putExtra("name", video.name);
+        intent.putExtra("path", video.path);
+        intent.putExtra("size", video.size);
+        if (startMs >= 0) intent.putExtra("startMs", startMs);
+        startActivity(intent);
+        overridePendingTransition(R.anim.fade_slide_in, R.anim.fade_out);
+    }
+
+    /** 跨视频精彩帧总览：点帧进播放器跳到该时间点。 */
+    private void showAllHighlights() {
+        Highlights.showList(this, "全部精彩帧", Highlights.list(this),
+                true, item -> {
+                    YunClient.Video video = new YunClient.Video();
+                    video.fileId = item.fileId;
+                    video.name = item.name;
+                    video.size = item.size;
+                    openVideo(video, item.posMs);
+                });
+    }
+
     private void showDataMenu() {
         String[] options = {"播放缓存", "导出备份", "从备份恢复"};
         new AlertDialog.Builder(this)
@@ -1410,22 +1537,58 @@ public class MainActivity extends Activity {
     }
 
     private void scanLibrary() {
+        scanLibrary(false);
+    }
+
+    /**
+     * 增量核对（默认）：本地列表先秒开，后台只深入指纹变化的文件夹；
+     * forceFull 时逐个文件夹重新列（长按刷新）。核对失败保留旧列表，
+     * 绝不清空；增量结果为空但本地原有视频时自动全量复核一次，
+     * 全量也确认为空才接受删除。
+     */
+    private void scanLibrary(boolean forceFull) {
         if (scanning || client == null) return;
         scanning = true;
-        setStatus("正在扫描所选文件夹…");
+        setStatus(forceFull ? "正在全量扫描所选文件夹…"
+                : "正在增量核对所选文件夹…");
         List<String[]> roots = new ArrayList<>(selectedFolders.values());
+        final boolean hadVideos = !allVideos.isEmpty();
         new Thread(() -> {
             try {
-                List<YunClient.Video> videos = client.scanVideos(roots,
-                        (foldersDone, found, path) -> runOnUiThread(() ->
-                                setStatus("正在扫描…已找到 " + found
-                                        + " 个视频")));
+                ScanCache.Store oldStore = ScanCache.load(this, "video");
+                ScanCache.Store newStore = new ScanCache.Store();
+                YunClient.ScanResult result = client
+                        .scanVideosIncremental(roots, oldStore, newStore,
+                                forceFull,
+                                (foldersDone, found, path) ->
+                                        runOnUiThread(() -> setStatus(
+                                                "正在核对…已找到 " + found
+                                                        + " 个视频")));
+                boolean confirmedFull = forceFull;
+                if (result.videos.isEmpty() && hadVideos && !forceFull) {
+                    // 增量说全删了：全量复核确认，防接口异常误删整库
+                    ScanCache.Store fullStore = new ScanCache.Store();
+                    result = client.scanVideosIncremental(roots, oldStore,
+                            fullStore, true, null);
+                    newStore = fullStore;
+                    confirmedFull = true;
+                }
+                ScanCache.save(this, "video", newStore);
+                final List<YunClient.Video> videos = result.videos;
+                final int skipped = result.skippedFolders;
+                final boolean wasFull = confirmedFull;
                 runOnUiThread(() -> {
                     scanning = false;
                     setVideos(videos);
                     saveLibraryCache();
-                    setStatus("共 " + videos.size()
-                            + " 个视频，正在生成缺失的封面…");
+                    setStatus("共 " + videos.size() + " 个视频"
+                            + (wasFull ? "（全量核对）"
+                                    : skipped > 0
+                                            ? "（增量核对，跳过 " + skipped
+                                                    + " 个未变化文件夹，"
+                                                    + "长按刷新可全量）"
+                                            : "（增量核对）")
+                            + "，正在生成缺失的封面…");
                     generateMissingPosters();
                 });
             } catch (Exception e) {
@@ -1443,9 +1606,18 @@ public class MainActivity extends Activity {
 
     private void setVideos(List<YunClient.Video> videos) {
         Collections.sort(videos, Comparator.comparing(v -> v.name.toLowerCase(Locale.ROOT)));
+        // 增量更新不重置滚动位置
+        final int pos = grid == null ? 0 : grid.getFirstVisiblePosition();
+        View first = grid == null ? null : grid.getChildAt(0);
+        final int offset = first == null ? 0 : first.getTop();
         allVideos.clear();
         allVideos.addAll(videos);
         applyFilter();
+        if (grid != null && pos > 0) {
+            grid.post(() -> grid.setSelectionFromTop(
+                    Math.min(pos, Math.max(0, shownVideos.size() - 1)),
+                    offset));
+        }
     }
 
     private void refreshSortButtons() {
@@ -1522,93 +1694,136 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------- 封面生成 ----------------
+    // ---------------- 封面生成（可见区优先） ----------------
+
+    /** 滚动时更新可见/临近集合，队列取任务时现算优先级自动插队/降级。 */
+    private void updateVisiblePosters(int first, int visibleCount) {
+        visiblePosterIds.clear();
+        nearPosterIds.clear();
+        int last = first + visibleCount - 1;
+        for (int i = Math.max(0, first);
+                i <= Math.min(last, shownVideos.size() - 1); i++) {
+            visiblePosterIds.add(shownVideos.get(i).fileId);
+        }
+        for (int i = Math.max(0, first - 12);
+                i <= Math.min(last + 12, shownVideos.size() - 1); i++) {
+            String id = shownVideos.get(i).fileId;
+            if (!visiblePosterIds.contains(id)) nearPosterIds.add(id);
+        }
+        // 新可见区缺封面的立刻入队（已在队列的靠优先级插队）
+        for (int i = Math.max(0, first);
+                i <= Math.min(last, shownVideos.size() - 1); i++) {
+            enqueuePoster(shownVideos.get(i), false);
+        }
+    }
+
+    private int posterPriority(String fileId) {
+        if (visiblePosterIds.contains(fileId)) return 0;
+        if (nearPosterIds.contains(fileId)) return 1;
+        return 2;
+    }
+
     private void generateMissingPosters() {
-        List<YunClient.Video> missing = new ArrayList<>();
         int skippedFailed = 0;
+        int queued = 0;
+        // 先按当前显示顺序入队，可见的靠优先级先跑，其余后台慢慢补
         for (YunClient.Video v : allVideos) {
             if (Posters.hasPoster(this, v.fileId)) continue;
             if (Posters.recentlyFailed(this, v.fileId)) {
                 skippedFailed++;
                 continue;
             }
-            missing.add(v);
+            if (enqueuePoster(v, false)) queued++;
         }
-        if (missing.isEmpty()) {
+        if (queued == 0 && postersPending.get() == 0) {
             if (skippedFailed > 0) {
                 setStatus("共 " + allVideos.size() + " 个视频，已生成封面 "
                         + (allVideos.size() - skippedFailed) + " 个，失败 "
                         + skippedFailed + " 个（长按海报可重试）");
             } else {
-                setStatus("共 " + allVideos.size() + " 个视频，封面已缓存到本地");
+                setStatus("共 " + allVideos.size()
+                        + " 个视频，封面已缓存到本地");
             }
-            return;
         }
-        // 去掉已经在生成中的，避免重复计数
-        missing.removeIf(v -> postersInProgress.contains(v.fileId));
-        if (missing.isEmpty()) return;
-        int generation = posterGeneration.incrementAndGet();
-        postersDone.set(0);
-        postersFailed.set(0);
-        lastPosterError = "";
-        postersTotal.set(missing.size());
-        for (YunClient.Video v : missing) generatePoster(v, false, generation);
     }
 
-    private void generatePoster(YunClient.Video video, boolean single, int generation) {
-        if (single) Posters.clearFailed(this, video.fileId);
-        if (!postersInProgress.add(video.fileId)) return;
-        posterExecutor.execute(() -> {
-            try {
-                long duration = Posters.generateWithClient(this, client, video);
-                if (duration > 0) video.durationMs = duration;
-            } catch (Exception e) {
-                // 失败要记下来并显示原因，不能静默吞掉后每次打开都重来
-                Posters.markFailed(this, video.fileId);
-                postersFailed.incrementAndGet();
-                lastPosterError = e.getMessage() == null ? e.toString() : e.getMessage();
-                if (single) {
-                    runOnUiThread(() -> showError("封面生成失败", e));
+    /**
+     * 入队生成封面。失败过的在退避期内不自动重试（不饿死可见区新任务），
+     * 手动长按重试（single）绕过退避并提到最高优先级。
+     */
+    private boolean enqueuePoster(YunClient.Video video, boolean single) {
+        if (video == null || client == null) return false;
+        if (!single && Posters.hasPoster(this, video.fileId)) return false;
+        if (!single && Posters.recentlyFailed(this, video.fileId)) {
+            return false;
+        }
+        if (single) {
+            Posters.clearFailed(this, video.fileId);
+            posterTasks.boost(video.fileId);
+        }
+        boolean submitted = posterTasks.submit(video.fileId,
+                () -> posterPriority(video.fileId),
+                () -> doGeneratePoster(video, single));
+        if (submitted) {
+            if (postersPending.incrementAndGet() == 1) {
+                postersFailed.set(0);
+                lastPosterError = "";
+            }
+        }
+        return submitted;
+    }
+
+    private void doGeneratePoster(YunClient.Video video, boolean single) {
+        boolean ok = false;
+        try {
+            long duration = Posters.generateWithClient(this, client, video);
+            if (duration > 0) video.durationMs = duration;
+            ok = true;
+        } catch (Exception e) {
+            // 失败记退避标记，退避期内滚动回来也不反复重试
+            Posters.markFailed(this, video.fileId);
+            postersFailed.incrementAndGet();
+            lastPosterError = e.getMessage() == null
+                    ? e.toString() : e.getMessage();
+            if (single) {
+                runOnUiThread(() -> showError("封面生成失败", e));
+            }
+        }
+        final boolean success = ok;
+        runOnUiThread(() -> {
+            // 只更新这一张封面，不整页刷新（避免闪烁/丢滚动位置）
+            if (success && grid != null) {
+                Bitmap poster = cachedPoster(video.fileId);
+                for (int i = 0; i < grid.getChildCount(); i++) {
+                    View cell = grid.getChildAt(i);
+                    if (cell instanceof LinearLayout
+                            && ((LinearLayout) cell).getChildCount() > 0) {
+                        View img = ((LinearLayout) cell).getChildAt(0);
+                        if (video.fileId.equals(img.getTag())
+                                && img instanceof ImageView
+                                && poster != null) {
+                            ((ImageView) img).setImageBitmap(poster);
+                        }
+                    }
                 }
             }
-            postersInProgress.remove(video.fileId);
-            runOnUiThread(() -> {
-                // 只更新这一张封面，不整页刷新（避免闪烁）
-                if (grid != null) {
-                    Bitmap poster = cachedPoster(video.fileId);
-                    for (int i = 0; i < grid.getChildCount(); i++) {
-                        View cell = grid.getChildAt(i);
-                        if (cell instanceof LinearLayout
-                                && ((LinearLayout) cell).getChildCount() > 0) {
-                            View img = ((LinearLayout) cell).getChildAt(0);
-                            if (video.fileId.equals(img.getTag())
-                                    && img instanceof ImageView
-                                    && poster != null) {
-                                ((ImageView) img).setImageBitmap(poster);
-                            }
-                        }
-                    }
+            int pending = postersPending.decrementAndGet();
+            if (pending <= 0) {
+                postersPending.set(0);
+                int failed = postersFailed.get();
+                if (failed > 0) {
+                    setStatus("共 " + allVideos.size() + " 个视频，封面失败 "
+                            + failed + " 个：" + lastPosterError
+                            + "（长按海报可重试）");
+                } else {
+                    setStatus("共 " + allVideos.size()
+                            + " 个视频，封面已生成并缓存到本地");
                 }
-                if (!single && generation == posterGeneration.get()) {
-                    int done = postersDone.incrementAndGet();
-                    int total = postersTotal.get();
-                    if (done >= total) {
-                        int failed = postersFailed.get();
-                        if (failed > 0) {
-                            setStatus("共 " + allVideos.size() + " 个视频，封面完成 "
-                                    + (total - failed) + " 个，失败 " + failed
-                                    + " 个：" + lastPosterError);
-                        } else {
-                            setStatus("共 " + allVideos.size()
-                                    + " 个视频，封面已生成并缓存到本地");
-                        }
-                        saveLibraryCache();
-                    } else {
-                        setStatus("正在生成封面 " + done + "/" + total
-                                + "（截取每个视频第 10 秒，生成后缓存本地）");
-                    }
-                }
-            });
+                saveLibraryCache();
+            } else if (pending % 5 == 0 || pending < 5) {
+                setStatus("正在生成封面（可见区优先），剩余 " + pending
+                        + " 个…");
+            }
         });
     }
 
@@ -1677,23 +1892,24 @@ public class MainActivity extends Activity {
                 cell.addView(image, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(94)));
                 name = text("", 13, TEXT, true);
-                name.setLines(2);
+                name.setLines(1);
+                name.setSingleLine(true);
                 name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                name.setPadding(dp(10), dp(8), dp(10), 0);
+                name.setPadding(dp(10), dp(6), dp(10), 0);
                 cell.addView(name);
                 meta = text("", 11, MUTED, false);
                 meta.setSingleLine(true);
                 meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                meta.setPadding(dp(10), dp(3), dp(10), 0);
+                meta.setPadding(dp(10), dp(1), dp(10), 0);
                 cell.addView(meta);
                 progressView = text(" ", 11, ACCENT, false);
                 progressView.setSingleLine(true);
-                progressView.setPadding(dp(10), dp(2), dp(10), 0);
+                progressView.setPadding(dp(10), dp(1), dp(10), 0);
                 cell.addView(progressView);
                 starView = text("", 14, ACCENT, false);
                 starView.setMaxLines(1);
                 starView.setLetterSpacing(0.15f);
-                starView.setPadding(dp(10), dp(4), dp(10), dp(10));
+                starView.setPadding(dp(10), dp(2), dp(10), dp(8));
                 cell.addView(starView);
             }
             YunClient.Video video = shownVideos.get(position);
@@ -1702,6 +1918,9 @@ public class MainActivity extends Activity {
             if (poster != null) {
                 image.setImageBitmap(poster);
             } else {
+                // 可见格子缺封面：入队并靠可见优先级插队生成
+                visiblePosterIds.add(video.fileId);
+                enqueuePoster(video, false);
                 image.setImageBitmap(null);
             }
             name.setText(stripExtension(video.name));
@@ -1710,11 +1929,18 @@ public class MainActivity extends Activity {
             m.append(formatSize(video.size));
             int pos = AuthStore.loadPosition(MainActivity.this, video.fileId);
             if (pos > 5000 && video.durationMs > 0) {
+                progressView.setTextColor(ACCENT);
                 progressView.setText(pos >= video.durationMs - 5000
                         ? "已看完"
-                        : "已看 " + (pos * 100 / video.durationMs) + "%");
+                        : "已看 " + Math.max(1L,
+                                pos * 100L / video.durationMs) + "%");
+            } else if (pos > 5000) {
+                // 时长未知时至少显示已看位置，不留空白
+                progressView.setTextColor(ACCENT);
+                progressView.setText("已看 " + formatDuration(pos));
             } else {
-                progressView.setText(" ");
+                progressView.setTextColor(MUTED);
+                progressView.setText("未看");
             }
             long recentAt = AuthStore.loadRecent(MainActivity.this, video.fileId);
             if (recentAt > 0) {

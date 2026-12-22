@@ -61,7 +61,14 @@ import java.util.zip.ZipInputStream;
 public class NovelActivity extends PageController {
     private YunClient client;
     private final ExecutorService ioPool = Executors.newFixedThreadPool(4);
-    private final Set<String> loading = ConcurrentHashMap.newKeySet();
+    /** 封面队列：可见区优先、不可见限并发，不与打开小说抢通道。 */
+    private final PriorityTasks coverTasks =
+            new PriorityTasks(3, 1, "novel-cover");
+    private final Set<String> visibleCoverIds =
+            ConcurrentHashMap.newKeySet();
+    private final Set<String> nearCoverIds = ConcurrentHashMap.newKeySet();
+    private final java.util.Map<String, Long> coverFailedAt =
+            new ConcurrentHashMap<>();
 
     private enum Screen { PICK_ROOT, LIBRARY, READER }
     private Screen screen = Screen.LIBRARY;
@@ -107,6 +114,9 @@ public class NovelActivity extends PageController {
     private TextView readerTitle;
     private TextView readerProgress;
     private float fontSize;
+    private LinearLayout ttsBar;
+    private Button ttsPlayBtn;
+    private TextView ttsStatus;
     private int theme; // 0 深色 1 纸色 2 护眼绿
 
     public NovelActivity(MainActivity host) {
@@ -256,7 +266,16 @@ public class NovelActivity extends PageController {
         browseId = "/";
         browsePath = "";
         LinearLayout root = pageRoot();
-        root.addView(text("选择小说文件夹", 22, Ui.TEXT, true));
+        LinearLayout pickTitleRow = new LinearLayout(this);
+        pickTitleRow.setOrientation(LinearLayout.HORIZONTAL);
+        pickTitleRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button pickBack = smallButton("‹ 返回");
+        pickBack.setOnClickListener(v -> exitPickRoot());
+        pickTitleRow.addView(pickBack);
+        TextView pickTitle = text("选择小说文件夹", 22, Ui.TEXT, true);
+        pickTitle.setPadding(dp(10), 0, 0, 0);
+        pickTitleRow.addView(pickTitle);
+        root.addView(pickTitleRow);
         TextView hint = text("进入装小说的那个文件夹，点下面按钮确认。"
                 + "里面和子文件夹里的 txt / epub 都会收进书架。",
                 13, Ui.MUTED, false);
@@ -341,6 +360,15 @@ public class NovelActivity extends PageController {
         loadBrowse();
     }
 
+    /** 未确认就返回：原根目录不变，回书架（首次未选则回视频页）。 */
+    private void exitPickRoot() {
+        if (prefs().getString("novel_root_id", null) != null) {
+            showLibrary();
+        } else {
+            finish();
+        }
+    }
+
     private void loadBrowse() {
         browsePathView.setText(browsePath.isEmpty() ? "根目录" : browsePath);
         browseStatus.setText("正在读取…");
@@ -421,9 +449,17 @@ public class NovelActivity extends PageController {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
         actionsLp.topMargin = dp(12);
         root.addView(actions, actionsLp);
+        Button random = smallButton("🎲随机");
+        random.setOnClickListener(v -> showRandomBook());
+        actions.addView(random, weightLp(0));
         Button refresh = smallButton("刷新");
-        refresh.setOnClickListener(v -> loadLibrary());
-        actions.addView(refresh, weightLp(0));
+        refresh.setOnClickListener(v -> loadLibrary(false));
+        refresh.setOnLongClickListener(v -> {
+            toast("全量刷新：逐层重新核对小说文件夹");
+            loadLibrary(true);
+            return true;
+        });
+        actions.addView(refresh, weightLp(8));
         Button change = smallButton("换文件夹");
         change.setOnClickListener(v -> showPickRoot());
         actions.addView(change, weightLp(8));
@@ -482,6 +518,31 @@ public class NovelActivity extends PageController {
         };
         grid.setAdapter(libraryAdapter);
         libraryGrid = grid;
+        grid.setOnScrollListener(new android.widget.AbsListView
+                .OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(
+                    android.widget.AbsListView view, int state) { }
+            @Override
+            public void onScroll(android.widget.AbsListView view,
+                    int first, int visibleCount, int total) {
+                visibleCoverIds.clear();
+                nearCoverIds.clear();
+                int last = first + visibleCount - 1;
+                for (int i = Math.max(0, first);
+                        i <= Math.min(last, shownBooks.size() - 1); i++) {
+                    visibleCoverIds.add(shownBooks.get(i).entry.fileId);
+                }
+                for (int i = Math.max(0, first - 12);
+                        i <= Math.min(last + 12,
+                                shownBooks.size() - 1); i++) {
+                    String id = shownBooks.get(i).entry.fileId;
+                    if (!visibleCoverIds.contains(id)) {
+                        nearCoverIds.add(id);
+                    }
+                }
+            }
+        });
         grid.setOnItemClickListener((p, v, position, id) -> {
             libraryScrollPos = grid.getFirstVisiblePosition();
             View first = grid.getChildAt(0);
@@ -567,7 +628,44 @@ public class NovelActivity extends PageController {
         return card;
     }
 
+    /** 随机来一部（小说）：优先无阅读进度的，没有未读再全库抽。 */
+    private void showRandomBook() {
+        List<Book> unread = new ArrayList<>();
+        for (Book book : books) {
+            if (savedProgress(book) == null) unread.add(book);
+        }
+        boolean preferUnread = !unread.isEmpty();
+        List<Book> pool = preferUnread ? unread : books;
+        List<RandomPicker.Candidate> candidates = new ArrayList<>();
+        for (Book b : pool) {
+            final Book book = b;
+            String progress = progressLabel(book);
+            candidates.add(new RandomPicker.Candidate(
+                    book.entry.fileId, book.title,
+                    (progress.isEmpty() ? "未读" : progress)
+                            + (book.folderName == null
+                                    || book.folderName.isEmpty()
+                                    ? "" : " · " + book.folderName),
+                    cover -> loadCover(book, cover),
+                    () -> openBook(book)));
+        }
+        RandomPicker.show(this, "🎲 随机来一部", "random_last_novel",
+                preferUnread
+                        ? "未读优先 · 共 " + unread.size() + " 本未读"
+                        : "都读过了，从全库 " + pool.size() + " 本里抽",
+                candidates);
+    }
+
     private void loadLibrary() {
+        loadLibrary(false);
+    }
+
+    /**
+     * 增量核对：本地书架秒开，后台逐层核对，指纹未变的文件夹跳过深入；
+     * 删除/改名在被列到的层级反映。任一层失败保留旧书架绝不清空；
+     * 增量结果为空但本地原有书时自动全量复核确认。长按刷新全量。
+     */
+    private void loadLibrary(boolean forceFull) {
         try {
             String cached = prefs().getString("novel_library_cache", "");
             if (cached != null && !cached.isEmpty() && books.isEmpty()) {
@@ -589,12 +687,30 @@ public class NovelActivity extends PageController {
             }
         } catch (Exception ignored) {
         }
-        libraryStatus.setText("正在扫描小说…");
+        libraryStatus.setText(forceFull ? "正在全量扫描小说…"
+                : "正在增量核对小说…");
         String rootId = prefs().getString("novel_root_id", "/");
+        final boolean hadBooks = !books.isEmpty();
         ioPool.execute(() -> {
             try {
+                ScanCache.Store oldStore = ScanCache.load(this, "novel");
+                ScanCache.Store newStore = new ScanCache.Store();
+                int[] skipped = {0};
                 List<Book> scanned = new ArrayList<>();
-                scanNovels(rootId, "", 0, scanned);
+                scanNovelsIncremental(rootId, "", 0, null, oldStore,
+                        newStore, forceFull, skipped,
+                        new java.util.HashSet<>(), scanned);
+                if (scanned.isEmpty() && hadBooks && !forceFull) {
+                    ScanCache.Store fullStore = new ScanCache.Store();
+                    List<Book> full = new ArrayList<>();
+                    scanNovelsIncremental(rootId, "", 0, null, oldStore,
+                            fullStore, true, skipped,
+                            new java.util.HashSet<>(), full);
+                    scanned = full;
+                    newStore = fullStore;
+                }
+                ScanCache.save(this, "novel", newStore);
+                final int skippedCount = skipped[0];
                 List<Book> found = new ArrayList<>();
                 Set<String> seen = new java.util.HashSet<>();
                 for (Book book : scanned) {
@@ -627,18 +743,42 @@ public class NovelActivity extends PageController {
                     boolean same = books.size() == found.size();
                     if (same) {
                         for (int i = 0; i < books.size(); i++) {
-                            if (!books.get(i).entry.fileId.equals(
-                                    found.get(i).entry.fileId)) {
+                            Book old = books.get(i);
+                            Book now = found.get(i);
+                            if (!old.entry.fileId.equals(now.entry.fileId)
+                                    || !old.entry.name.equals(now.entry.name)
+                                    || old.entry.size != now.entry.size) {
                                 same = false;
                                 break;
                             }
                         }
                     }
+                    int pos = libraryGrid == null ? 0
+                            : libraryGrid.getFirstVisiblePosition();
+                    View firstChild = libraryGrid == null ? null
+                            : libraryGrid.getChildAt(0);
+                    int offset = firstChild == null ? 0 : firstChild.getTop();
                     books = found;
-                    if (!same) applyFilter();
+                    if (!same) {
+                        applyFilter();
+                        if (libraryGrid != null && pos > 0) {
+                            libraryGrid.post(() ->
+                                    libraryGrid.setSelectionFromTop(
+                                            Math.min(pos, Math.max(0,
+                                                    shownBooks.size() - 1)),
+                                            offset));
+                        }
+                    }
                     libraryStatus.setText(found.isEmpty()
                             ? "没找到 txt / epub，点「换文件夹」确认位置"
-                            : "共 " + found.size() + " 本，点封面开始看；长按可换封面");
+                            : "共 " + found.size() + " 本"
+                                    + (skippedCount > 0
+                                            ? "（增量核对，跳过 "
+                                                    + skippedCount
+                                                    + " 个未变化文件夹，"
+                                                    + "长按刷新可全量）"
+                                            : "")
+                                    + "，点封面开始看；长按可换封面");
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> libraryStatus.setText(books.isEmpty()
@@ -649,19 +789,80 @@ public class NovelActivity extends PageController {
         ensureGrokImages();
     }
 
-    private void scanNovels(String folderId, String folderName, int depth,
-                            List<Book> out) throws Exception {
+    /**
+     * 增量扫描小说（3 层内）：根目录永远列，子文件夹指纹未变跳过深入
+     * 复用快照；分页重叠由 listEntries 按 fileId 去重，文件夹再按
+     * fileId 防重复进入。任一层列目录失败抛异常，调用方保留旧书架。
+     */
+    private void scanNovelsIncremental(String folderId, String folderName,
+            int depth, YunClient.Entry entryInfo,
+            ScanCache.Store oldStore, ScanCache.Store newStore,
+            boolean forceFull, int[] skipped, Set<String> visited,
+            List<Book> out) throws Exception {
         if (depth > 3 || out.size() > 2000) return;
-        for (YunClient.Entry e : client.listEntries(folderId)) {
+        if (!visited.add(folderId)) return;
+        ScanCache.Snap snap = oldStore.get(folderId);
+        if (!forceFull && entryInfo != null
+                && ScanCache.fingerprintMatches(snap, entryInfo.name,
+                        entryInfo.updatedAt, entryInfo.size,
+                        "novel", depth)) {
+            skipped[0]++;
+            newStore.put(snap);
+            for (int i = 0; i < snap.items.length(); i++) {
+                org.json.JSONObject o = snap.items.getJSONObject(i);
+                Book book = new Book();
+                book.entry = new YunClient.Entry();
+                book.entry.fileId = o.optString("fileId");
+                book.entry.name = o.optString("name");
+                book.entry.size = o.optLong("size");
+                book.entry.updatedAt = o.optString("updatedAt");
+                book.title = stripExtension(book.entry.name);
+                book.folderName = folderName;
+                if (!book.entry.fileId.isEmpty()) out.add(book);
+            }
+            for (YunClient.Entry sub : snap.subs) {
+                scanNovelsIncremental(sub.fileId, sub.name, depth + 1,
+                        sub, oldStore, newStore, forceFull, skipped,
+                        visited, out);
+            }
+            return;
+        }
+        List<YunClient.Entry> entries = client.listEntries(folderId);
+        ScanCache.Snap fresh = new ScanCache.Snap();
+        fresh.folderId = folderId;
+        fresh.name = entryInfo == null ? folderName : entryInfo.name;
+        fresh.updatedAt = entryInfo == null || entryInfo.updatedAt == null
+                ? "" : entryInfo.updatedAt;
+        fresh.size = entryInfo == null ? 0 : entryInfo.size;
+        fresh.mode = "novel";
+        fresh.depth = depth;
+        fresh.childCount = entries.size();
+        fresh.childHash = ScanCache.childHash(entries);
+        fresh.listedAt = System.currentTimeMillis();
+        List<YunClient.Entry> subs = new ArrayList<>();
+        for (YunClient.Entry e : entries) {
             if (e.folder) {
-                scanNovels(e.fileId, e.name, depth + 1, out);
+                fresh.subs.add(e);
+                subs.add(e);
             } else if (isNovel(e.name)) {
                 Book book = new Book();
                 book.entry = e;
                 book.title = stripExtension(e.name);
                 book.folderName = folderName;
                 out.add(book);
+                org.json.JSONObject o = new org.json.JSONObject();
+                o.put("fileId", e.fileId);
+                o.put("name", e.name);
+                o.put("size", e.size);
+                o.put("updatedAt",
+                        e.updatedAt == null ? "" : e.updatedAt);
+                fresh.items.put(o);
             }
+        }
+        newStore.put(fresh);
+        for (YunClient.Entry sub : subs) {
+            scanNovelsIncremental(sub.fileId, sub.name, depth + 1, sub,
+                    oldStore, newStore, forceFull, skipped, visited, out);
         }
     }
 
@@ -713,11 +914,7 @@ public class NovelActivity extends PageController {
                     (a, b) -> MangaActivity.naturalCompare(a.name, b.name));
             grokImages = images;
             grokLoading = false;
-            runOnUiThread(() -> {
-                if (screen == Screen.LIBRARY && libraryAdapter != null) {
-                    libraryAdapter.notifyDataSetChanged();
-                }
-            });
+            // 不整页刷新：等待中的封面任务会各自回填单项封面
         });
     }
 
@@ -743,11 +940,25 @@ public class NovelActivity extends PageController {
         }
         // 先给排版封面占位，封面图下载好再换上
         cover.setImageBitmap(typographicCover(book.title));
-        if (!loading.add("ncover:" + book.entry.fileId)) return;
-        ioPool.execute(() -> {
+        // 失败退避 10 分钟，滚动反复经过不重试
+        Long failedAt = coverFailedAt.get(book.entry.fileId);
+        if (failedAt != null
+                && System.currentTimeMillis() - failedAt < 10L * 60 * 1000) {
+            return;
+        }
+        visibleCoverIds.add(book.entry.fileId);
+        coverTasks.submit("ncover:" + book.entry.fileId,
+                () -> visibleCoverIds.contains(book.entry.fileId) ? 0
+                        : nearCoverIds.contains(book.entry.fileId) ? 1 : 2,
+                () -> {
+            boolean ok = false;
             try {
                 ensureGrokImagesSync();
-                if (grokImages == null || grokImages.isEmpty()) return;
+                if (grokImages == null) {
+                    ok = true; // 图库还在加载，不记失败，下次可见再试
+                    return;
+                }
+                if (grokImages.isEmpty()) return;
                 int seed = prefs().getInt("novel_cover_seed", 0);
                 int offset = prefs().getInt(coverOffsetKey(book), 0);
                 int index = Math.floorMod(
@@ -760,7 +971,9 @@ public class NovelActivity extends PageController {
                 try (FileOutputStream out = new FileOutputStream(coverFile)) {
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out);
                 }
+                ok = true;
                 Bitmap coverBitmap = bitmap;
+                // 只更新这一张封面，不整页刷新
                 runOnUiThread(() -> {
                     if (book.entry.fileId.equals(cover.getTag())) {
                         cover.setImageBitmap(coverBitmap);
@@ -768,7 +981,9 @@ public class NovelActivity extends PageController {
                 });
             } catch (Exception ignored) {
             } finally {
-                loading.remove("ncover:" + book.entry.fileId);
+                if (ok) coverFailedAt.remove(book.entry.fileId);
+                else coverFailedAt.put(book.entry.fileId,
+                        System.currentTimeMillis());
             }
         });
     }
@@ -883,6 +1098,13 @@ public class NovelActivity extends PageController {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         bookmarkLp.leftMargin = dp(8);
         topBar.addView(bookmark, bookmarkLp);
+        Button ttsBtn = smallButton("🔊 朗读");
+        ttsBtn.setOnClickListener(v -> showTtsDialog());
+        LinearLayout.LayoutParams ttsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        ttsLp.leftMargin = dp(8);
+        topBar.addView(ttsBtn, ttsLp);
         Button settings = smallButton("设置");
         settings.setOnClickListener(v -> showReaderSettings());
         LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(
@@ -935,6 +1157,77 @@ public class NovelActivity extends PageController {
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         readerBottomBar = bottomBar;
 
+        ttsBar = new LinearLayout(this);
+        ttsBar.setOrientation(LinearLayout.HORIZONTAL);
+        ttsBar.setGravity(Gravity.CENTER_VERTICAL);
+        ttsBar.setPadding(dp(12), dp(6), dp(12), dp(6));
+        ttsBar.setBackgroundColor(0xE61B2636);
+        Button ttsPrev = smallButton("⏮");
+        ttsPrev.setOnClickListener(v ->
+                TtsService.command(this, TtsService.ACTION_PREV));
+        ttsBar.addView(ttsPrev);
+        ttsPlayBtn = smallButton("⏸");
+        ttsPlayBtn.setOnClickListener(v ->
+                TtsService.command(this, TtsService.ACTION_TOGGLE));
+        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        playLp.leftMargin = dp(8);
+        ttsBar.addView(ttsPlayBtn, playLp);
+        Button ttsNext = smallButton("⏭");
+        ttsNext.setOnClickListener(v ->
+                TtsService.command(this, TtsService.ACTION_NEXT));
+        LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        nextLp.leftMargin = dp(8);
+        ttsBar.addView(ttsNext, nextLp);
+        ttsStatus = text("", 12, Ui.MUTED, false);
+        ttsStatus.setMaxLines(3);
+        ttsStatus.setOnClickListener(v -> {
+            String full = ttsStatus.getText().toString();
+            if (!full.isEmpty()) {
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("朗读状态")
+                        .setMessage(full)
+                        .setPositiveButton("知道了", null)
+                        .setNeutralButton("复制", (d, w) -> {
+                            android.content.ClipboardManager cm =
+                                    (android.content.ClipboardManager)
+                                            getSystemService(
+                                                    CLIPBOARD_SERVICE);
+                            if (cm != null) {
+                                cm.setPrimaryClip(android.content.ClipData
+                                        .newPlainText("朗读报错", full));
+                                toast("已复制完整报错");
+                            }
+                        })
+                        .show();
+            }
+        });
+        ttsStatus.setPadding(dp(10), 0, dp(6), 0);
+        ttsBar.addView(ttsStatus, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button ttsStop = smallButton("停止");
+        ttsStop.setOnClickListener(v -> {
+            TtsService.command(this, TtsService.ACTION_STOP);
+            ttsBar.setVisibility(View.GONE);
+        });
+        ttsBar.addView(ttsStop);
+        ttsBar.setVisibility(TtsService.instance != null
+                && TtsService.bookData != null
+                && TtsService.bookData.bookKey.equals(
+                        MangaActivity.sha1(currentBook.entry.fileId))
+                ? View.VISIBLE : View.GONE);
+        FrameLayout.LayoutParams ttsBarLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        ttsBarLp.bottomMargin = dp(56);
+        root.addView(ttsBar, ttsBarLp);
+        TtsService.listener = (bookKey, ch, seg, playing, status) ->
+                runOnUiThread(() -> onTtsState(bookKey, ch, seg, playing,
+                        status));
+
         applyTheme(root, topBar, bottomBar);
         setContentView(root);
     }
@@ -956,6 +1249,13 @@ public class NovelActivity extends PageController {
                     float dy = Math.abs(event.getY() - downY[0]);
                     long dt = System.currentTimeMillis() - downTime[0];
                     if (dx < dp(14) && dy < dp(14) && dt < 350) {
+                        // 朗读模式：点段落直接从该段开始朗读
+                        if (ttsBar != null
+                                && ttsBar.getVisibility() == View.VISIBLE
+                                && jumpTtsToTap(event.getX(),
+                                        event.getY())) {
+                            return true;
+                        }
                         int screenY = (int) event.getY();
                         int pageHeight = (int) (readerScroll.getHeight()
                                 * 0.88f);
@@ -997,6 +1297,36 @@ public class NovelActivity extends PageController {
             }
             return false;
         });
+    }
+
+    /** 朗读模式点正文：定位点击段落并跳读，成功返回 true。 */
+    private boolean jumpTtsToTap(float x, float y) {
+        if (TtsService.instance == null) return false;
+        try {
+            android.text.Layout layout = readerText.getLayout();
+            if (layout == null || chapters.isEmpty()) return false;
+            int textY = (int) y + readerScroll.getScrollY()
+                    - readerText.getPaddingTop();
+            int line = layout.getLineForVertical(Math.max(0, textY));
+            int offset = layout.getOffsetForHorizontal(line,
+                    x - readerText.getPaddingLeft());
+            ChapterSplitter.Chapter chapter = chapters.get(chapterIndex);
+            String body = fullText.substring(chapter.start, chapter.end)
+                    .trim();
+            java.util.List<NovelTts.Seg> segs =
+                    NovelTts.splitSegmentRanges(body);
+            if (segs.isEmpty()) return false;
+            int seg = segs.size() - 1;
+            for (int i = 0; i < segs.size(); i++) {
+                if (offset < segs.get(i).end) { seg = i; break; }
+            }
+            TtsService.jumpTo(this, chapterIndex, seg);
+            highlightSegment(chapterIndex, seg);
+            toast("从第 " + (seg + 1) + " 段开始朗读");
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private void animateBar(View bar, boolean top) {
@@ -1170,6 +1500,165 @@ public class NovelActivity extends PageController {
                 which -> showChapter(which, 0f), null);
     }
 
+
+    // ---------------- 朗读 ----------------
+    private void showTtsDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(10), dp(20), dp(4));
+        TextView engineNote = text("百炼云端朗读（可能被审核拦截）",
+                14, Ui.TEXT, true);
+        box.addView(engineNote);
+
+        TextView voiceLabel = text("音色", 14, Ui.TEXT, true);
+        voiceLabel.setPadding(0, dp(14), 0, dp(4));
+        box.addView(voiceLabel);
+        Button voiceBtn = smallButton("");
+        Runnable refreshVoice = () -> voiceBtn.setText("云端音色 "
+                + NovelTts.CLOUD_VOICE_NAMES[java.util.Arrays
+                        .asList(NovelTts.CLOUD_VOICES)
+                        .indexOf(NovelTts.cloudVoice(this))]);
+        voiceBtn.setOnClickListener(v -> Ui.listDialog(this, "选择云端音色",
+                NovelTts.CLOUD_VOICE_NAMES,
+                java.util.Arrays.asList(NovelTts.CLOUD_VOICES)
+                        .indexOf(NovelTts.cloudVoice(this)),
+                which -> {
+                    NovelTts.setCloudVoice(this,
+                            NovelTts.CLOUD_VOICES[which]);
+                    refreshVoice.run();
+                }, null));
+        refreshVoice.run();
+        box.addView(voiceBtn);
+
+        TextView speedLabel = text("", 14, Ui.TEXT, true);
+        speedLabel.setPadding(0, dp(14), 0, 0);
+        box.addView(speedLabel);
+        SeekBar speedSeek = new SeekBar(this);
+        speedSeek.setMax(15); // 0.5..2.0 步进0.1
+        speedSeek.setProgress(Math.round((NovelTts.speed(this) - 0.5f) * 10));
+        Runnable refreshSpeed = () -> speedLabel.setText("语速 "
+                + String.format(java.util.Locale.US, "%.1f",
+                        0.5f + speedSeek.getProgress() * 0.1f) + "x");
+        speedSeek.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+                    @Override public void onProgressChanged(SeekBar sb,
+                            int p, boolean fromUser) { refreshSpeed.run(); }
+                    @Override public void onStartTrackingTouch(SeekBar sb) { }
+                    @Override public void onStopTrackingTouch(SeekBar sb) { }
+                });
+        refreshSpeed.run();
+        box.addView(speedSeek);
+        TextView bgNote = text("息屏/后台可持续朗读，通知栏可暂停、"
+                + "下一章。小米手机请把云盘影院省电策略设为「无限制」，"
+                + "避免息屏被杀。", 12, Ui.MUTED, false);
+        bgNote.setPadding(0, dp(12), 0, 0);
+        box.addView(bgNote);
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("小说朗读")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开始朗读", (d, w) -> {
+                    NovelTts.setSpeed(this,
+                            0.5f + speedSeek.getProgress() * 0.1f);
+                    startTts();
+                })
+                .show();
+    }
+
+    private void startTts() {
+        // 清理旧版已下载的本地朗读模型，释放约140MB
+        new Thread(() -> NovelTts.cleanupLocalModel(this)).start();
+        launchTts();
+    }
+
+    private void launchTts() {
+        TtsService.BookData data = new TtsService.BookData();
+        data.bookKey = MangaActivity.sha1(currentBook.entry.fileId);
+        data.title = currentBook.title;
+        for (ChapterSplitter.Chapter c : chapters) {
+            data.chapterTitles.add(c.title);
+            data.chapterTexts.add(
+                    fullText.substring(c.start, c.end).trim());
+        }
+        TtsService.bookData = data;
+        int seg = 0;
+        String brk = prefs().getString("tts_break_" + data.bookKey, null);
+        if (brk != null) {
+            String[] parts = brk.split("\\|");
+            if (parts.length == 2
+                    && parseInt(parts[0]) == chapterIndex) {
+                seg = parseInt(parts[1]);
+            }
+        }
+        if (ttsBar != null) ttsBar.setVisibility(View.VISIBLE);
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && host.checkSelfPermission(
+                        android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager
+                                .PERMISSION_GRANTED) {
+            host.requestPermissions(new String[]{
+                    android.Manifest.permission.POST_NOTIFICATIONS}, 7006);
+        }
+        TtsService.start(this, chapterIndex, seg);
+        toast("开始朗读（后台播放，通知栏可控制）");
+    }
+
+    private void onTtsState(String bookKey, int ch, int seg,
+                            boolean playing, String status) {
+        if (currentBook == null || screen != Screen.READER) return;
+        if (!bookKey.equals(MangaActivity.sha1(currentBook.entry.fileId))) {
+            return;
+        }
+        if ("已停止".equals(status)) {
+            if (ttsBar != null) ttsBar.setVisibility(View.GONE);
+            return;
+        }
+        if (ttsBar != null) {
+            ttsBar.setVisibility(View.VISIBLE);
+            ttsPlayBtn.setText(playing ? "⏸" : "▶");
+            ttsStatus.setText(status);
+        }
+        if (ch != chapterIndex && ch >= 0 && ch < chapters.size()) {
+            showChapter(ch, 0f);
+        }
+        highlightSegment(ch, seg);
+    }
+
+    private int highlightedChapter = -1;
+    private int highlightedSegment = -1;
+
+    private void highlightSegment(int ch, int seg) {
+        if (ch != chapterIndex || readerText == null
+                || chapters.isEmpty()) return;
+        ChapterSplitter.Chapter chapter = chapters.get(ch);
+        String body = fullText.substring(chapter.start, chapter.end).trim();
+        java.util.List<NovelTts.Seg> segs =
+                NovelTts.splitSegmentRanges(body);
+        if (seg < 0 || seg >= segs.size()) return;
+        NovelTts.Seg target = segs.get(seg);
+        boolean same = ch == highlightedChapter
+                && seg == highlightedSegment;
+        highlightedChapter = ch;
+        highlightedSegment = seg;
+        android.text.SpannableString span =
+                new android.text.SpannableString(body);
+        span.setSpan(new android.text.style.BackgroundColorSpan(0x55F5B544),
+                target.start, Math.min(body.length(), target.end),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        readerText.setText(span);
+        if (same) return; // 同段状态刷新只重绘高亮，不反复滚动
+        final int at = target.start;
+        readerText.post(() -> {
+            android.text.Layout layout = readerText.getLayout();
+            if (layout == null) return;
+            int line = layout.getLineForOffset(at);
+            int y = layout.getLineTop(line) + readerText.getPaddingTop()
+                    - dp(120);
+            readerScroll.smoothScrollTo(0, Math.max(0, y));
+        });
+    }
+
     private void showReaderSettings() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -1220,9 +1709,15 @@ public class NovelActivity extends PageController {
         if (screen == Screen.READER) {
             saveProgress();
             showLibrary();
-        } else if (screen == Screen.PICK_ROOT
-                && prefs().getString("novel_root_id", null) != null) {
-            showLibrary();
+        } else if (screen == Screen.PICK_ROOT) {
+            if (!folderStack.isEmpty()) {
+                String[] parent = folderStack.pop();
+                browseId = parent[0];
+                browsePath = parent[1];
+                loadBrowse();
+            } else {
+                exitPickRoot();
+            }
         } else {
             finish();
         }
@@ -1419,9 +1914,9 @@ public class NovelActivity extends PageController {
             return "已看完";
         }
         int percent = total > 0
-                ? Math.min(99, Math.round(
-                        (chapterIndex + ratio) * 100f / total))
-                : 0;
+                ? Math.max(1, Math.min(99, Math.round(
+                        (chapterIndex + ratio) * 100f / total)))
+                : 1;
         return "已读 " + percent + "%";
     }
 

@@ -56,6 +56,14 @@ import java.util.concurrent.Executors;
 public class MangaActivity extends PageController {
     private YunClient client;
     private final ExecutorService ioPool = Executors.newFixedThreadPool(4);
+    /** 封面队列：可见区优先、不可见限并发，与打开漫画的 openPool 分开。 */
+    private final PriorityTasks coverTasks =
+            new PriorityTasks(3, 1, "manga-cover");
+    private final Set<String> visibleCoverIds =
+            ConcurrentHashMap.newKeySet();
+    private final Set<String> nearCoverIds = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> coverFailedAt =
+            new ConcurrentHashMap<>();
     /** 打开漫画专用线程：不能和封面/页面下载共用队列，
      *  否则点漫画会被几百个封面任务堵在后面进不去。 */
     private final ExecutorService openPool =
@@ -63,7 +71,6 @@ public class MangaActivity extends PageController {
     /** 阅读页下载专用，和封面队列分开，翻页不被封面堵。 */
     private final ExecutorService pagePool =
             Executors.newFixedThreadPool(4);
-    private final Set<String> loading = ConcurrentHashMap.newKeySet();
     /** 同一页正在下载时后来者的回调也要排队，不能丢弃（否则翻到该页会一直停在加载中）。 */
     private final Map<String, List<BitmapCallback>> pendingCallbacks =
             new HashMap<>();
@@ -287,7 +294,16 @@ public class MangaActivity extends PageController {
         browseId = "/";
         browsePath = "";
         LinearLayout root = pageRoot();
-        root.addView(text("选择漫画文件夹", 22, Ui.TEXT, true));
+        LinearLayout pickTitleRow = new LinearLayout(this);
+        pickTitleRow.setOrientation(LinearLayout.HORIZONTAL);
+        pickTitleRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button pickBack = smallButton("‹ 返回");
+        pickBack.setOnClickListener(v -> exitPickRoot());
+        pickTitleRow.addView(pickBack);
+        TextView pickTitle = text("选择漫画文件夹", 22, Ui.TEXT, true);
+        pickTitle.setPadding(dp(10), 0, 0, 0);
+        pickTitleRow.addView(pickTitle);
+        root.addView(pickTitleRow);
         TextView hint = text("进入装漫画的那个文件夹（里面是一部部漫画的文件夹），"
                 + "然后点下面的按钮确认。", 13, Ui.MUTED, false);
         hint.setPadding(0, dp(6), 0, dp(10));
@@ -371,6 +387,15 @@ public class MangaActivity extends PageController {
         root.addView(confirm, confirmLp);
         setContentView(root);
         loadBrowse();
+    }
+
+    /** 未确认就返回：原根目录不变，回书架（首次未选则回视频页）。 */
+    private void exitPickRoot() {
+        if (prefs().getString("manga_root_id", null) != null) {
+            showLibrary();
+        } else {
+            finish();
+        }
     }
 
     private void loadBrowse() {
@@ -464,9 +489,17 @@ public class MangaActivity extends PageController {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
         actionsLp.topMargin = dp(12);
         root.addView(actions, actionsLp);
+        Button random = smallButton("🎲随机");
+        random.setOnClickListener(v -> showRandomComic());
+        actions.addView(random, weightLp(0));
         Button refresh = smallButton("刷新");
-        refresh.setOnClickListener(v -> loadLibrary());
-        actions.addView(refresh, weightLp(0));
+        refresh.setOnClickListener(v -> loadLibrary(false));
+        refresh.setOnLongClickListener(v -> {
+            toast("全量刷新：重新核对漫画文件夹");
+            loadLibrary(true);
+            return true;
+        });
+        actions.addView(refresh, weightLp(8));
         Button sort = smallButton(sortByRecent ? "最近阅读" : "按名称");
         sort.setOnClickListener(v -> {
             sortByRecent = !sortByRecent;
@@ -527,6 +560,15 @@ public class MangaActivity extends PageController {
         };
         grid.setAdapter(libraryAdapter);
         libraryGrid = grid;
+        grid.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(AbsListView view, int state) { }
+            @Override
+            public void onScroll(AbsListView view, int first,
+                    int visibleCount, int total) {
+                updateVisibleCovers(first, visibleCount, shownComics);
+            }
+        });
         grid.post(() -> grid.setSelectionFromTop(libraryScrollPos,
                 libraryScrollOffset));
         grid.setOnItemClickListener((p, v, position, id) -> {
@@ -603,12 +645,13 @@ public class MangaActivity extends PageController {
         name.setPadding(dp(2), dp(6), dp(2), 0);
         card.addView(name);
         List<YunClient.Entry> group = mergedGroups.get(comic.fileId);
-        // 合并漫画首页只写共几章；单本只写已读百分比
+        // 一级目录统一只写已读百分比（合并漫画按整部算），未读灰色标明
         String progress = group != null
-                ? "共 " + group.size() + " 章"
+                ? mergedProgressLabel(comic, group)
                 : progressLabel(comic.fileId);
-        // 进度行固定预留一行，无进度也占位，保证卡片等高
-        TextView p = text(progress, 11, Ui.ACCENT, false);
+        boolean hasProgress = !progress.isEmpty();
+        TextView p = text(hasProgress ? progress : "未读", 11,
+                hasProgress ? Ui.ACCENT : Ui.MUTED, false);
         p.setSingleLine(true);
         p.setEllipsize(android.text.TextUtils.TruncateAt.END);
         p.setPadding(dp(2), dp(2), dp(2), 0);
@@ -696,7 +739,72 @@ public class MangaActivity extends PageController {
         return key.isEmpty() ? name.trim() : key;
     }
 
+    /** 随机来一部（漫画）：优先无阅读进度的，没有未读再全库抽。 */
+    private void showRandomComic() {
+        List<YunClient.Entry> unread = new ArrayList<>();
+        for (YunClient.Entry comic : comics) {
+            List<YunClient.Entry> group = mergedGroups.get(comic.fileId);
+            String progress = group != null
+                    ? mergedProgressLabel(comic, group)
+                    : progressLabel(comic.fileId);
+            if (progress.isEmpty()) unread.add(comic);
+        }
+        boolean preferUnread = !unread.isEmpty();
+        List<YunClient.Entry> pool = preferUnread ? unread : comics;
+        List<RandomPicker.Candidate> candidates = new ArrayList<>();
+        for (YunClient.Entry e : pool) {
+            final YunClient.Entry comic = e;
+            List<YunClient.Entry> group = mergedGroups.get(comic.fileId);
+            String progress = group != null
+                    ? mergedProgressLabel(comic, group)
+                    : progressLabel(comic.fileId);
+            String subtitle = progress.isEmpty() ? "未读" : progress;
+            if (group != null) subtitle += " · 共 " + group.size() + " 章";
+            candidates.add(new RandomPicker.Candidate(
+                    comic.fileId, comic.name, subtitle,
+                    cover -> loadCover(comic, cover),
+                    () -> openComic(comic)));
+        }
+        RandomPicker.show(this, "🎲 随机来一部", "random_last_manga",
+                preferUnread
+                        ? "未读优先 · 共 " + unread.size() + " 部未读"
+                        : "都读过了，从全库 " + pool.size() + " 部里抽",
+                candidates);
+    }
+
+    private void updateVisibleCovers(int first, int visibleCount,
+                                     List<YunClient.Entry> items) {
+        visibleCoverIds.clear();
+        nearCoverIds.clear();
+        int last = first + visibleCount - 1;
+        for (int i = Math.max(0, first);
+                i <= Math.min(last, items.size() - 1); i++) {
+            visibleCoverIds.add(items.get(i).fileId);
+        }
+        for (int i = Math.max(0, first - 12);
+                i <= Math.min(last + 12, items.size() - 1); i++) {
+            String id = items.get(i).fileId;
+            if (!visibleCoverIds.contains(id)) nearCoverIds.add(id);
+        }
+    }
+
+    private int coverPriority(String fileId) {
+        if (visibleCoverIds.contains(fileId)) return 0;
+        if (nearCoverIds.contains(fileId)) return 1;
+        return 2;
+    }
+
     private void loadLibrary() {
+        loadLibrary(false);
+    }
+
+    /**
+     * 增量核对：本地书架秒开，后台只列漫画根目录一层并比对子项哈希
+     * （fileId/名称/size/updatedAt）；没变化就不重建列表、不动滚动位置，
+     * 删除/改名会让哈希变化从而反映到书架。列目录失败保留旧书架，
+     * 绝不清空。forceFull（长按刷新）跳过哈希比对强制重建。
+     */
+    private void loadLibrary(boolean forceFull) {
         // 先显示上次的书架缓存，网络失败也不空白
         try {
             String cached = prefs().getString("manga_library_cache", "");
@@ -716,13 +824,26 @@ public class MangaActivity extends PageController {
             }
         } catch (Exception ignored) {
         }
-        libraryStatus.setText("正在读取漫画文件夹…");
+        libraryStatus.setText("正在核对漫画文件夹…");
         String rootId = prefs().getString("manga_root_id", "/");
         ioPool.execute(() -> {
             try {
                 List<YunClient.Entry> folders = new ArrayList<>();
                 List<YunClient.Entry> rootImages = new ArrayList<>();
-                for (YunClient.Entry e : client.listEntries(rootId)) {
+                List<YunClient.Entry> rootEntries =
+                        client.listEntries(rootId);
+                String rootHash = ScanCache.childHash(rootEntries);
+                boolean unchanged = !forceFull && !comics.isEmpty()
+                        && rootHash.equals(prefs().getString(
+                                "manga_root_hash", ""));
+                if (unchanged) {
+                    runOnUiThread(() -> libraryStatus.setText(
+                            "共 " + comics.size()
+                                    + " 部漫画（已核对，无变化，"
+                                    + "长按刷新可全量）"));
+                    return;
+                }
+                for (YunClient.Entry e : rootEntries) {
                     if (e.folder) folders.add(e);
                     else if (isImage(e.name)) rootImages.add(e);
                 }
@@ -745,20 +866,47 @@ public class MangaActivity extends PageController {
                             arr.toString()).apply();
                 } catch (Exception ignored) {
                 }
+                if (folders.isEmpty() && !comics.isEmpty() && !forceFull) {
+                    // 增量核对说全删了但本地原有书架：不采信这次空结果，
+                    // 保留旧书架提示全量复核，防接口异常误删
+                    runOnUiThread(() -> libraryStatus.setText(
+                            "核对结果为空，已保留本地书架"
+                                    + "（长按刷新全量复核）"));
+                    return;
+                }
+                prefs().edit().putString("manga_root_hash", rootHash)
+                        .apply();
                 List<YunClient.Entry> merged = mergeChapterFolders(folders);
                 runOnUiThread(() -> {
                     boolean same = comics.size() == merged.size();
                     if (same) {
                         for (int i = 0; i < comics.size(); i++) {
                             if (!comics.get(i).fileId.equals(
-                                    merged.get(i).fileId)) {
+                                    merged.get(i).fileId)
+                                    || !comics.get(i).name.equals(
+                                            merged.get(i).name)) {
                                 same = false;
                                 break;
                             }
                         }
                     }
+                    // 增量更新保留滚动位置
+                    int pos = libraryGrid == null ? 0
+                            : libraryGrid.getFirstVisiblePosition();
+                    View firstChild = libraryGrid == null ? null
+                            : libraryGrid.getChildAt(0);
+                    int offset = firstChild == null ? 0 : firstChild.getTop();
                     comics = merged;
-                    if (!same) applyComicFilter();
+                    if (!same) {
+                        applyComicFilter();
+                        if (libraryGrid != null && pos > 0) {
+                            libraryGrid.post(() ->
+                                    libraryGrid.setSelectionFromTop(
+                                            Math.min(pos, Math.max(0,
+                                                    shownComics.size() - 1)),
+                                            offset));
+                        }
+                    }
                     libraryStatus.setText("共 " + comics.size()
                             + " 部漫画，点封面开始看");
                 });
@@ -1019,7 +1167,10 @@ public class MangaActivity extends PageController {
                     chapterSaved = saved;
                 }
                 String chapterProgress = percentLabel(chapterSaved);
-                TextView p = text(chapterProgress, 11, Ui.ACCENT, false);
+                boolean chapterHasProgress = !chapterProgress.isEmpty();
+                TextView p = text(
+                        chapterHasProgress ? chapterProgress : "未读", 11,
+                        chapterHasProgress ? Ui.ACCENT : Ui.MUTED, false);
                 p.setSingleLine(true);
                 p.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 p.setPadding(dp(2), dp(2), dp(2), 0);
@@ -1033,6 +1184,15 @@ public class MangaActivity extends PageController {
             }
         };
         grid.setAdapter(chaptersAdapter);
+        grid.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(AbsListView view, int state) { }
+            @Override
+            public void onScroll(AbsListView view, int first,
+                    int visibleCount, int total) {
+                updateVisibleCovers(first, visibleCount, chapters);
+            }
+        });
         grid.post(() -> grid.setSelection(chapterScrollPos));
         grid.setOnItemClickListener((p, v, position, id) -> {
             chapterScrollPos = grid.getFirstVisiblePosition();
@@ -1761,10 +1921,13 @@ public class MangaActivity extends PageController {
                 showLibrary();
                 break;
             case PICK_ROOT:
-                if (prefs().getString("manga_root_id", null) != null) {
-                    showLibrary();
+                if (!folderStack.isEmpty()) {
+                    String[] parent = folderStack.pop();
+                    browseId = parent[0];
+                    browsePath = parent[1];
+                    loadBrowse();
                 } else {
-                    finish();
+                    exitPickRoot();
                 }
                 break;
             default:
@@ -1837,8 +2000,16 @@ public class MangaActivity extends PageController {
                 return;
             }
         }
-        if (!loading.add("cover:" + comic.fileId)) return;
-        ioPool.execute(() -> {
+        // 失败退避 10 分钟：滚动反复经过也不重试，不饿死可见区新封面
+        Long failedAt = coverFailedAt.get(comic.fileId);
+        if (failedAt != null
+                && System.currentTimeMillis() - failedAt < 10L * 60 * 1000) {
+            return;
+        }
+        visibleCoverIds.add(comic.fileId);
+        coverTasks.submit("cover:" + comic.fileId,
+                () -> coverPriority(comic.fileId), () -> {
+            boolean ok = false;
             try {
                 List<YunClient.Entry> group = mergedGroups.get(comic.fileId);
                 String coverSourceId = group != null && !group.isEmpty()
@@ -1851,7 +2022,9 @@ public class MangaActivity extends PageController {
                 try (FileOutputStream out = new FileOutputStream(coverFile)) {
                     full.compress(Bitmap.CompressFormat.JPEG, 82, out);
                 }
+                ok = true;
                 Bitmap coverBitmap = full;
+                // 只更新这一张封面，不整页刷新
                 runOnUiThread(() -> {
                     if (comic.fileId.equals(cover.getTag())) {
                         cover.setImageBitmap(coverBitmap);
@@ -1859,7 +2032,9 @@ public class MangaActivity extends PageController {
                 });
             } catch (Exception ignored) {
             } finally {
-                loading.remove("cover:" + comic.fileId);
+                if (ok) coverFailedAt.remove(comic.fileId);
+                else coverFailedAt.put(comic.fileId,
+                        System.currentTimeMillis());
             }
         });
     }
@@ -1952,6 +2127,7 @@ public class MangaActivity extends PageController {
                     deleteChildren(pageDir());
                     deleteChildren(coverDir());
                     bitmapCache.clear();
+                    coverFailedAt.clear();
                     runOnUiThread(() -> {
                         toast("漫画缓存已清理");
                         loadLibrary();
@@ -2073,6 +2249,48 @@ public class MangaActivity extends PageController {
 
     private String progressLabel(String comicId) {
         return percentLabel(savedProgress(comicId));
+    }
+
+    /**
+     * 合并漫画一级卡片的整部百分比：以读到的章节在组内的位置，
+     * 加该章内页码比例，再除以总章数。合并进度缺失时回退到
+     * 各章单独存的进度，取读得最靠后的一章。
+     */
+    private String mergedProgressLabel(YunClient.Entry comic,
+            List<YunClient.Entry> group) {
+        if (group == null || group.isEmpty()) return "";
+        int bestIndex = -1;
+        String[] bestSaved = null;
+        String[] mergedSaved = savedProgress(comic.fileId);
+        if (mergedSaved != null) {
+            for (int i = 0; i < group.size(); i++) {
+                if (group.get(i).fileId.equals(mergedSaved[0])) {
+                    bestIndex = i;
+                    bestSaved = mergedSaved;
+                    break;
+                }
+            }
+        }
+        if (bestSaved == null) {
+            for (int i = 0; i < group.size(); i++) {
+                String[] saved = savedProgress(group.get(i).fileId);
+                if (saved != null && i > bestIndex) {
+                    bestIndex = i;
+                    bestSaved = saved;
+                }
+            }
+        }
+        if (bestSaved == null || bestIndex < 0) return "";
+        int page = parseInt(bestSaved[1]) + 1;
+        int total = parseInt(bestSaved[2]);
+        float chapterFraction = total > 0
+                ? Math.min(1f, page / (float) total) : 0f;
+        if (bestIndex == group.size() - 1 && total > 0 && page >= total) {
+            return "已看完";
+        }
+        int percent = Math.max(1, Math.min(99, Math.round(
+                (bestIndex + chapterFraction) * 100f / group.size())));
+        return "已读 " + percent + "%";
     }
 
     /** 黄色小字只写百分比，不写页数。 */

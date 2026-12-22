@@ -9,9 +9,13 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
+import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -67,11 +71,24 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
             new java.util.ArrayList<>();
     private boolean subtitlesOn = true;
     private long subtitleFileMtime = 0;
+    private TextView liveSubStatus;
+    private LiveSubtitle liveSubtitle;
+    private String liveSubError;
+    private boolean liveSubActionable;
     private TextView timeView;
     private ProgressBarView seekBar;
     private Button playBtn;
     private Button speedBtn;
     private Button fillBtn;
+    private Button bgBtn;
+    /** 后台播放开关（持久化，默认关）：开时退后台/息屏只出声音不暂停。 */
+    private boolean bgPlayEnabled = false;
+    /** 精彩帧/总览点进来的目标时间点，优先于保存进度。 */
+    private int startMs = -1;
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
+    private boolean resumeOnFocusGain = false;
+    private BgPlayService.Listener bgListener;
     private LinearLayout controlsBar;
     private LinearLayout topBar;
     private View drawerScrim;
@@ -129,6 +146,10 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         fileId = getIntent().getStringExtra("fileId");
         videoName = getIntent().getStringExtra("name");
         fileSize = getIntent().getLongExtra("size", -1);
+        startMs = getIntent().getIntExtra("startMs", -1);
+        bgPlayEnabled = getSharedPreferences("yunplayer", MODE_PRIVATE)
+                .getBoolean("player_bg_play", false);
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         VideoCache.init(this);
         if (fileId != null) AuthStore.recordRecent(this, fileId);
 
@@ -187,6 +208,47 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         subtitleLp.bottomMargin = dp(88);
         root.addView(subtitleView, subtitleLp);
         subtitleRoot = root;
+        liveSubStatus = new TextView(this);
+        liveSubStatus.setTextColor(Color.parseColor("#F5B544"));
+        liveSubStatus.setTextSize(12);
+        liveSubStatus.setPadding(dp(12), dp(5), dp(12), dp(5));
+        liveSubStatus.setBackground(Ui.rounded(
+                Color.parseColor("#99000000"), 999, this));
+        liveSubStatus.setVisibility(View.GONE);
+        FrameLayout.LayoutParams liveLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        liveLp.topMargin = dp(64);
+        liveLp.leftMargin = dp(16);
+        liveLp.rightMargin = dp(16);
+        root.addView(liveSubStatus, liveLp);
+        liveSubStatus.setOnClickListener(v -> {
+            if (liveSubError != null) {
+                new AlertDialog.Builder(this)
+                        .setTitle("边看边译报错")
+                        .setMessage(liveSubError)
+                        .setPositiveButton("复制", (d, w) -> {
+                            android.content.ClipboardManager cm =
+                                    (android.content.ClipboardManager)
+                                            getSystemService(CLIPBOARD_SERVICE);
+                            if (cm != null) {
+                                cm.setPrimaryClip(android.content.ClipData
+                                        .newPlainText("error", liveSubError));
+                            }
+                            toast("已复制");
+                        })
+                        .setNegativeButton("重试", (d, w) -> {
+                            if (liveSubtitle != null) {
+                                liveSubtitle.requestAction();
+                            }
+                        })
+                        .setNeutralButton("关闭", null)
+                        .show();
+            } else if (liveSubActionable && liveSubtitle != null) {
+                liveSubtitle.requestAction();
+            }
+        });
         // 恢复上次拖到的位置（按屏幕高度比例存）；旋转后容器高度变了，
         // 必须按新高度重算，否则横屏位置比例会跑偏。
         root.addOnLayoutChangeListener(
@@ -208,7 +270,7 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
                 android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{Color.parseColor("#CC000000"),
                         Color.parseColor("#00000000")}));
-        topBar.setPadding(dp(10), dp(12), dp(12), dp(18));
+        topBar.setPadding(dp(6), dp(8), dp(8), dp(12));
         Button backBtn = barButton("‹ 返回");
         backBtn.setOnClickListener(v -> {
             finish();
@@ -221,6 +283,9 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         titleView.setTextSize(17);
         titleView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         titleView.setMaxLines(1);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titleView.setMinWidth(0);
         topBar.addView(titleView, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button starBtn = barButton(starLabel());
@@ -253,11 +318,11 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
                 android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
                 new int[]{Color.parseColor("#D9000000"),
                         Color.parseColor("#00000000")}));
-        controlsBar.setPadding(dp(16), dp(18), dp(16), dp(14));
+        controlsBar.setPadding(dp(10), dp(10), dp(10), dp(8));
 
         seekBar = new ProgressBarView(this);
         controlsBar.addView(seekBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(32)));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -269,8 +334,13 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         timeView.setTextColor(Color.WHITE);
         timeView.setTextSize(13);
         timeView.setText("0:00 / 0:00");
-        row.addView(timeView, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        timeView.setSingleLine(true);
+        LinearLayout.LayoutParams timeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        timeLp.leftMargin = dp(8);
+        timeLp.rightMargin = dp(4);
+        row.addView(timeView, timeLp);
         fillBtn = barButton("铺满");
         fillBtn.setOnClickListener(v -> {
             fillScreen = !fillScreen;
@@ -283,7 +353,25 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         speedBtn = barButton("1.0x");
         speedBtn.setOnClickListener(v -> showSpeedDrawer());
         row.addView(speedBtn);
-        controlsBar.addView(row);
+        Button markBtn = barButton("✦ 标记帧");
+        markBtn.setOnClickListener(v -> markHighlight());
+        row.addView(markBtn);
+        Button framesBtn = barButton("精彩帧");
+        framesBtn.setOnClickListener(v -> showHighlights());
+        row.addView(framesBtn);
+        bgBtn = barButton(bgPlayEnabled ? "后台：开" : "后台：关");
+        bgBtn.setOnClickListener(v -> toggleBgPlay());
+        row.addView(bgBtn);
+        // 底部一行紧凑布局：横屏不占两行，竖屏横向可滑不挤压
+        android.widget.HorizontalScrollView rowScroll =
+                new android.widget.HorizontalScrollView(this);
+        rowScroll.setHorizontalScrollBarEnabled(false);
+        rowScroll.addView(row, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        controlsBar.addView(rowScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
         controlsBar.setOnTouchListener((v, event) -> true);
         root.addView(controlsBar, new FrameLayout.LayoutParams(
@@ -294,6 +382,21 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
 
         root.setOnTouchListener(new GestureHandler());
         setContentView(root);
+        bgListener = new BgPlayService.Listener() {
+            @Override public void onToggle() {
+                runOnUiThread(() -> togglePlay());
+            }
+            @Override public void onStop() {
+                runOnUiThread(() -> {
+                    if (player != null && prepared && player.isPlaying()) {
+                        player.pause();
+                        playBtn.setText("播放");
+                    }
+                    savePosition();
+                });
+            }
+        };
+        BgPlayService.listener = bgListener;
         updateImmersive();
 
         // 有本地缓存（文件头已缓存）就立刻用缓存起播，直链后台并行拿；
@@ -434,12 +537,16 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
                 prepared = true;
                 handler.removeCallbacks(prepareTimeoutRunnable);
                 adjustAspectRatio();
-                int resume = AuthStore.loadPosition(this, fileId);
+                boolean fromHighlight = startMs >= 0;
+                int resume = fromHighlight ? startMs
+                        : AuthStore.loadPosition(this, fileId);
+                startMs = -1;
                 long cached = VideoCache.entry(fileId, videoName, fileSize).cachedBytes();
                 String cacheNote = cached > 0
                         ? "已缓存 " + VideoCache.formatBytes(cached) : "";
-                if (resume > 3000 && resume < mp.getDuration() - 5000) {
-                    pendingResumeMs = resume;
+                if ((fromHighlight ? resume >= 0 : resume > 3000)
+                        && resume < mp.getDuration() - 5000) {
+                    pendingResumeMs = Math.max(1, resume);
                     showHint("从 " + formatTime(resume) + " 继续播放"
                             + (cacheNote.isEmpty() ? "" : " · " + cacheNote), false);
                     mp.setOnSeekCompleteListener(seekPlayer -> {
@@ -463,12 +570,22 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
                 }
                 playBtn.setText("暂停");
                 applySpeed();
-                handler.removeCallbacks(progressTicker);
+                if (bgPlayEnabled) {
+                    requestAudioFocus();
+                    BgPlayService.startOrUpdate(this,
+                            MainActivity.stripExtension(
+                                    videoName == null ? "" : videoName),
+                            fileId, videoName, fileSize, true);
+                }
+                stopLiveSubtitle();
+        handler.removeCallbacks(progressTicker);
         handler.removeCallbacks(prepareTimeoutRunnable);
                 handler.post(progressTicker);
+                startLiveSubtitle(resume > 0 ? resume : 0);
                 scheduleHideControls();
             });
             player.setOnCompletionListener(mp -> {
+                BgPlayService.stop(this);
                 AuthStore.clearPosition(this, fileId);
                 playBtn.setText("播放");
                 setControlsVisible(true);
@@ -512,6 +629,7 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
     }
 
     private void showPlayError(Exception e) {
+        BgPlayService.stop(this);
         hideHint();
         new AlertDialog.Builder(this)
                 .setTitle("播放失败")
@@ -530,6 +648,7 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         // 旧版把连续点击排队、等上一次 OnSeekComplete 才执行，
         // 回调不来或位置不对时，后面的跳转就全被吞掉。
         final int generation = ++seekGeneration;
+        if (liveSubtitle != null) liveSubtitle.onSeek(targetMs);
         pendingSeekMs = targetMs;
         pendingSeekSinceMs = System.currentTimeMillis();
         player.setOnSeekCompleteListener(mp -> {
@@ -576,12 +695,190 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
             savePosition();
             showHint("已暂停", false);
             setControlsVisible(true);
+            syncBgNotification(false);
         } else {
+            if (bgPlayEnabled) requestAudioFocus();
             player.start();
             playBtn.setText("暂停");
             hideHint();
             scheduleHideControls();
+            syncBgNotification(true);
         }
+    }
+
+    private void syncBgNotification(boolean playing) {
+        if (!bgPlayEnabled) return;
+        BgPlayService.startOrUpdate(this,
+                MainActivity.stripExtension(
+                        videoName == null ? "" : videoName),
+                fileId, videoName, fileSize, playing);
+    }
+
+    // ---------------- 后台播放 ----------------
+
+    private void toggleBgPlay() {
+        bgPlayEnabled = !bgPlayEnabled;
+        getSharedPreferences("yunplayer", MODE_PRIVATE).edit()
+                .putBoolean("player_bg_play", bgPlayEnabled).apply();
+        bgBtn.setText(bgPlayEnabled ? "后台：开" : "后台：关");
+        if (bgPlayEnabled) {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(
+                            android.Manifest.permission.POST_NOTIFICATIONS)
+                            != android.content.pm.PackageManager
+                                    .PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        android.Manifest.permission.POST_NOTIFICATIONS},
+                        7005);
+            }
+            requestAudioFocus();
+            boolean playing = player != null && prepared
+                    && player.isPlaying();
+            BgPlayService.startOrUpdate(this,
+                    MainActivity.stripExtension(
+                            videoName == null ? "" : videoName),
+                    fileId, videoName, fileSize, playing);
+            showHint("后台播放已开：退到后台/息屏只听声音", false);
+            boolean tipShown = getSharedPreferences("yunplayer",
+                    MODE_PRIVATE).getBoolean("bg_play_tip_shown", false);
+            if (!tipShown) {
+                getSharedPreferences("yunplayer", MODE_PRIVATE).edit()
+                        .putBoolean("bg_play_tip_shown", true).apply();
+                new AlertDialog.Builder(this)
+                        .setTitle("后台播放小提示")
+                        .setMessage("小米手机请把云盘影院的省电策略设为"
+                                + "「无限制」，否则息屏久了系统可能杀掉"
+                                + "后台播放：手机设置 → 应用设置 → "
+                                + "应用管理 → 云盘影院 → 省电策略 → "
+                                + "无限制。小说朗读同理。")
+                        .setPositiveButton("知道了", null)
+                        .setNegativeButton("去应用设置", (d, w) -> {
+                            try {
+                                Intent intent = new Intent(
+                                        android.provider.Settings
+                                                .ACTION_APPLICATION_DETAILS_SETTINGS);
+                                intent.setData(android.net.Uri.parse(
+                                        "package:" + getPackageName()));
+                                startActivity(intent);
+                            } catch (Exception ignored) {
+                            }
+                        })
+                        .show();
+            }
+        } else {
+            BgPlayService.stop(this);
+            abandonAudioFocus();
+            showHint("后台播放已关：退到后台将暂停", false);
+        }
+        scheduleHideControls();
+    }
+
+    private void requestAudioFocus() {
+        if (audioManager == null) return;
+        try {
+            if (focusRequest == null) {
+                focusRequest = new AudioFocusRequest.Builder(
+                        AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(
+                                        AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build())
+                        .setOnAudioFocusChangeListener(
+                                this::onAudioFocusChange, handler)
+                        .build();
+            }
+            audioManager.requestAudioFocus(focusRequest);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager == null || focusRequest == null) return;
+        try {
+            audioManager.abandonAudioFocusRequest(focusRequest);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void onAudioFocusChange(int change) {
+        if (!bgPlayEnabled || player == null || !prepared) return;
+        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            resumeOnFocusGain = false;
+            if (player.isPlaying()) togglePlay();
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if (player.isPlaying()) {
+                resumeOnFocusGain = true;
+                player.pause();
+                playBtn.setText("播放");
+                savePosition();
+                syncBgNotification(false);
+            }
+        } else if (change
+                == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            try { player.setVolume(0.2f, 0.2f); } catch (Exception ignored) { }
+        } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            try { player.setVolume(1f, 1f); } catch (Exception ignored) { }
+            if (resumeOnFocusGain) {
+                resumeOnFocusGain = false;
+                player.start();
+                playBtn.setText("暂停");
+                syncBgNotification(true);
+            }
+        }
+    }
+
+    // ---------------- 精彩帧 ----------------
+
+    private void markHighlight() {
+        if (!prepared || player == null || fileId == null) {
+            toast("视频还没开始播放，稍等再标记");
+            return;
+        }
+        final int posMs;
+        final Bitmap bitmap;
+        try {
+            posMs = player.getCurrentPosition();
+            bitmap = textureView.getBitmap();
+        } catch (Exception e) {
+            toast("标记失败：" + e.getMessage());
+            return;
+        }
+        if (bitmap == null) {
+            toast("当前画面还没准备好，稍等再标记");
+            return;
+        }
+        final String fid = fileId;
+        final String name = videoName;
+        final long size = fileSize;
+        new Thread(() -> {
+            try {
+                Highlights.add(this, fid, name, size, posMs, bitmap);
+                runOnUiThread(() -> showHint(
+                        "已标记精彩帧 " + Highlights.formatTime(posMs),
+                        false));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("标记失败：" + e.getMessage()));
+            } finally {
+                bitmap.recycle();
+            }
+        }).start();
+        scheduleHideControls();
+    }
+
+    private void showHighlights() {
+        handler.removeCallbacks(hideControlsRunnable);
+        Highlights.showList(this, "精彩帧",
+                Highlights.listFor(this, fileId), false, item -> {
+                    seekToTarget(item.posMs);
+                    if (prepared && player != null && !player.isPlaying()) {
+                        if (bgPlayEnabled) requestAudioFocus();
+                        player.start();
+                        playBtn.setText("暂停");
+                        syncBgNotification(true);
+                    }
+                    scheduleHideControls();
+                });
     }
 
     private String formatSpeed(float speed) {
@@ -868,6 +1165,10 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         options.add("字幕大小");
         options.add(subtitleLocked() ? "解锁字幕（可拖动位置）" : "锁定字幕位置");
         options.add("字幕位置重置");
+        boolean liveOn = getSharedPreferences("yunplayer", MODE_PRIVATE)
+                .getBoolean("live_subtitle_enabled", true);
+        options.add(liveOn ? "边看边翻译：开（点此关）"
+                : "边看边翻译：关（点此开）");
         if (has) {
             options.add("删除已导入字幕");
         }
@@ -917,6 +1218,26 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
                         lp.bottomMargin = dp(88);
                         subtitleView.setLayoutParams(lp);
                         toast("字幕位置已重置");
+                    } else if (picked.startsWith("边看边翻译")) {
+                        boolean nowOn = !getSharedPreferences("yunplayer",
+                                MODE_PRIVATE)
+                                .getBoolean("live_subtitle_enabled", true);
+                        getSharedPreferences("yunplayer", MODE_PRIVATE).edit()
+                                .putBoolean("live_subtitle_enabled", nowOn)
+                                .apply();
+                        if (nowOn) {
+                            int pos = 0;
+                            try {
+                                if (prepared && player != null) {
+                                    pos = player.getCurrentPosition();
+                                }
+                            } catch (Exception ignored) {}
+                            startLiveSubtitle(pos);
+                            toast("边看边翻译已开");
+                        } else {
+                            stopLiveSubtitle();
+                            toast("边看边翻译已关");
+                        }
                     } else if (picked.equals("删除已导入字幕")) {
                         Subtitles.delete(this, fileId);
                         subtitleCues = new java.util.ArrayList<>();
@@ -948,6 +1269,42 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         }
     }
 
+    private void startLiveSubtitle(long startPosMs) {
+        if (fileId == null || liveSubtitle != null) return;
+        if (!getSharedPreferences("yunplayer", MODE_PRIVATE)
+                .getBoolean("live_subtitle_enabled", true)) return;
+        YunClient.Video video = new YunClient.Video();
+        video.fileId = fileId;
+        video.name = videoName;
+        video.size = fileSize;
+        try {
+            if (prepared && player != null) {
+                video.durationMs = player.getDuration();
+            }
+        } catch (Exception ignored) {}
+        liveSubtitle = new LiveSubtitle(this, video,
+                (text, error, actionable) -> runOnUiThread(() -> {
+                    liveSubError = error;
+                    liveSubActionable = actionable;
+                    if (text == null) {
+                        liveSubStatus.setVisibility(View.GONE);
+                    } else {
+                        liveSubStatus.setText(text);
+                        liveSubStatus.setVisibility(View.VISIBLE);
+                    }
+                }));
+        liveSubtitle.start(startPosMs, video.durationMs);
+    }
+
+    private void stopLiveSubtitle() {
+        if (liveSubtitle != null) {
+            liveSubtitle.stop();
+            liveSubtitle = null;
+        }
+        liveSubError = null;
+        if (liveSubStatus != null) liveSubStatus.setVisibility(View.GONE);
+    }
+
     private void updateProgress() {
         if (seekBar != null) seekBar.invalidate();
         // AI 字幕后台生成完会原子替换字幕文件，mtime 变了就重新加载
@@ -964,6 +1321,10 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         try {
             int duration = player.getDuration();
             int position = player.getCurrentPosition();
+            if (liveSubtitle != null) {
+                liveSubtitle.update(position, player.isPlaying(),
+                        longPressSpeed ? 2.0f : speeds[speedIndex], duration);
+            }
             if (subtitlesOn && !subtitleCues.isEmpty()
                     && subtitleView != null) {
                 String text = Subtitles.textAt(subtitleCues, position);
@@ -1386,9 +1747,40 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        // 通知栏点回已在播的同一视频：什么都不做，别重开
+        String fid = intent.getStringExtra("fileId");
+        int target = intent.getIntExtra("startMs", -1);
+        if (fid != null && fid.equals(fileId) && target > 0
+                && prepared && player != null) {
+            seekToTarget(target);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 后台播放回前台：画面由 onSurfaceTextureAvailable 重新挂上，
+        // 这里只同步按钮与通知状态
+        if (player != null && prepared) {
+            playBtn.setText(player.isPlaying() ? "暂停" : "播放");
+            if (bgPlayEnabled) syncBgNotification(player.isPlaying());
+        }
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         savePosition();
+        if (bgPlayEnabled && player != null && prepared
+                && player.isPlaying()) {
+            // 后台播放开着：不暂停，只出声音（画面 Surface 销毁时已摘掉），
+            // 前台服务+唤醒锁在开启/起播时已就位，这里再刷新一次通知
+            syncBgNotification(true);
+            return;
+        }
         if (player != null && player.isPlaying()) {
             player.pause();
             playBtn.setText("播放");
@@ -1398,6 +1790,11 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (BgPlayService.listener == bgListener) {
+            BgPlayService.listener = null;
+        }
+        BgPlayService.stop(this);
+        abandonAudioFocus();
         handler.removeCallbacks(progressTicker);
         handler.removeCallbacks(hideControlsRunnable);
         handler.removeCallbacks(resumeStartFallback);
@@ -1412,15 +1809,20 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
         Button b = new Button(this);
         Ui.bounce(b);
         b.setText(s);
-        b.setTextSize(14);
+        b.setTextSize(13);
+        b.setSingleLine(true);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
         b.setBackground(Ui.rounded(Color.parseColor("#33FFFFFF"), 999, this));
-        b.setPadding(dp(14), dp(7), dp(14), dp(7));
+        b.setPadding(dp(10), dp(5), dp(10), dp(5));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(6);
+        lp.leftMargin = dp(4);
         b.setLayoutParams(lp);
         Ui.pressEffect(b);
         return b;
