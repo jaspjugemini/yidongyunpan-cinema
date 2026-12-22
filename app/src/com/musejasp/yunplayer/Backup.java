@@ -1,0 +1,571 @@
+package com.musejasp.yunplayer;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * 个人数据备份/恢复（zip）。
+ *
+ * 只带可恢复的个人数据：打星、播放进度、近期浏览、选定文件夹、媒体库缓存、
+ * 字幕设置、已导入/生成的字幕与识别缓存、封面图与手动封面标记。
+ * 明确不带：移动云盘授权、百炼 API 密钥（换机后重新登录/填写）、
+ * 播放缓存（体积大、可重新拉取）、识别模型（可重新下载）。
+ *
+ * 恢复是合并覆盖：备份里有的覆盖同名项，备份里没有的现有数据保留。
+ * 导入先全部解到临时目录并校验，通过后才落到正式位置，
+ * 坏包/伪造包不会把现有数据弄坏一半；授权与密钥类键即使被塞进包里也拒绝导入。
+ */
+public class Backup {
+    static final String FORMAT = "yun139-player-backup";
+    static final int VERSION = 1;
+
+    private static final long MAX_TOTAL_BYTES = 600L * 1024 * 1024;
+    private static final long MAX_FILE_BYTES = 32L * 1024 * 1024;
+    private static final long MAX_JSON_BYTES = 16L * 1024 * 1024;
+    private static final int MAX_ENTRIES = 6000;
+
+    public static class Summary {
+        public int stars;
+        public int positions;
+        public int recents;
+        public int subtitles;
+        public int cueCaches;
+        public int posters;
+        public int mangaProgress;
+        public long bytes;
+
+        public String describe() {
+            return "打星 " + stars + " 个、播放进度 " + positions
+                    + " 个、近期浏览 " + recents + " 个、字幕 " + subtitles
+                    + " 个（识别缓存 " + cueCaches + " 个）、封面 " + posters + " 张"
+                    + (mangaProgress > 0
+                            ? "、漫画进度 " + mangaProgress + " 部" : "");
+        }
+    }
+
+    // ---------------- 导出 ----------------
+
+    public static Summary exportTo(Context ctx, OutputStream rawOut) throws Exception {
+        Summary summary = new Summary();
+        JSONObject prefsJson = collectPrefs(ctx, summary);
+        List<File> subtitleFiles = listFiles(new File(ctx.getFilesDir(), "subtitles"),
+                ".srt", ".cues.json");
+        List<File> posterFiles = listFiles(new File(ctx.getFilesDir(), "posters"), ".jpg");
+        for (File f : subtitleFiles) {
+            if (f.getName().endsWith(".cues.json")) summary.cueCaches++;
+            else summary.subtitles++;
+        }
+        summary.posters = posterFiles.size();
+
+        JSONObject manifest = new JSONObject();
+        manifest.put("format", FORMAT);
+        manifest.put("version", VERSION);
+        manifest.put("createdAt", System.currentTimeMillis());
+        manifest.put("stars", summary.stars);
+        manifest.put("positions", summary.positions);
+        manifest.put("recents", summary.recents);
+        manifest.put("subtitles", summary.subtitles);
+        manifest.put("cueCaches", summary.cueCaches);
+        manifest.put("posters", summary.posters);
+
+        CountingOutputStream counting = new CountingOutputStream(rawOut);
+        try (ZipOutputStream zip = new ZipOutputStream(counting)) {
+            writeEntry(zip, "manifest.json",
+                    manifest.toString(2).getBytes(StandardCharsets.UTF_8));
+            writeEntry(zip, "prefs.json",
+                    prefsJson.toString().getBytes(StandardCharsets.UTF_8));
+            for (File f : subtitleFiles) {
+                writeFileEntry(zip, "subtitles/" + f.getName(), f);
+            }
+            for (File f : posterFiles) {
+                writeFileEntry(zip, "posters/" + f.getName(), f);
+            }
+            zip.finish();
+        }
+        summary.bytes = counting.count;
+        return summary;
+    }
+
+    /** 只收集白名单键；授权/密钥永不进备份。 */
+    private static JSONObject collectPrefs(Context ctx, Summary summary) throws Exception {
+        SharedPreferences prefs = ctx.getSharedPreferences("yunplayer",
+                Context.MODE_PRIVATE);
+        JSONObject out = new JSONObject();
+        for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
+            String key = e.getKey();
+            Object value = e.getValue();
+            if (key.startsWith("star_") && value instanceof Integer) {
+                out.put(key, value);
+                summary.stars++;
+            } else if (key.startsWith("pos_") && value instanceof Integer) {
+                out.put(key, value);
+                summary.positions++;
+            } else if (key.startsWith("recent_") && value instanceof Long) {
+                out.put(key, value);
+                summary.recents++;
+            } else if ((key.startsWith("manga_prog_")
+                    || key.startsWith("novel_prog_")
+                    || key.startsWith("novel_bookmarks_"))
+                    && value instanceof String) {
+                out.put(key, value);
+                summary.mangaProgress++;
+            } else if (key.startsWith("novel_cover_off_")
+                    && value instanceof Integer) {
+                out.put(key, value);
+            } else if (key.equals("manual_posters") && value instanceof Set) {
+                JSONArray arr = new JSONArray();
+                for (Object item : (Set<?>) value) arr.put(String.valueOf(item));
+                out.put(key, arr);
+            } else if (isAllowedScalarKey(key)
+                    && (value instanceof String || value instanceof Integer
+                    || value instanceof Long || value instanceof Float
+                    || value instanceof Boolean)) {
+                out.put(key, value);
+            }
+            // auth_enc / bailian_key_enc / poster_fail_version 等一律不导出
+        }
+        return out;
+    }
+
+    private static boolean isAllowedScalarKey(String key) {
+        return key.equals("selected_folders")
+                || key.equals("library_json")
+                || key.equals("sort_mode")
+                || key.equals("subtitle_text_size")
+                || key.equals("subtitle_bottom_frac")
+                || key.equals("subtitle_locked")
+                || key.equals("player_brightness")
+                || key.equals("manga_root_id")
+                || key.equals("manga_root_name")
+                || key.equals("manga_mode")
+                || key.equals("novel_root_id")
+                || key.equals("novel_root_name")
+                || key.equals("novel_font_size")
+                || key.equals("novel_theme")
+                || key.equals("novel_cover_seed");
+    }
+
+    // ---------------- 恢复 ----------------
+
+    public static Summary importFrom(Context ctx, InputStream rawIn) throws Exception {
+        File staging = new File(ctx.getCacheDir(), "backup-restore");
+        deleteRecursively(staging);
+        if (!staging.mkdirs()) throw new Exception("无法创建恢复临时目录");
+        try {
+            JSONObject manifest = null;
+            JSONObject prefsJson = null;
+            List<File> stagedSubtitles = new ArrayList<>();
+            List<File> stagedPosters = new ArrayList<>();
+            long total = 0;
+            int entries = 0;
+            Set<String> seen = new HashSet<>();
+
+            try (ZipInputStream zip = new ZipInputStream(rawIn)) {
+                ZipEntry entry;
+                byte[] buffer = new byte[64 * 1024];
+                while ((entry = zip.getNextEntry()) != null) {
+                    entries++;
+                    if (entries > MAX_ENTRIES) {
+                        throw new Exception("备份包条目过多，已拒绝恢复");
+                    }
+                    String name = entry.getName();
+                    if (entry.isDirectory()) continue;
+                    if (!seen.add(name)) {
+                        throw new Exception("备份包有重复条目：" + name);
+                    }
+                    if (!isAllowedEntry(name)) {
+                        throw new Exception("备份包包含不允许的文件：" + name);
+                    }
+                    boolean isJson = name.endsWith(".json")
+                            && !name.endsWith(".cues.json");
+                    long cap = isJson ? MAX_JSON_BYTES : MAX_FILE_BYTES;
+                    ByteArrayOutputStream memory = isJson
+                            ? new ByteArrayOutputStream() : null;
+                    File target = null;
+                    FileOutputStream fileOut = null;
+                    if (!isJson) {
+                        target = new File(staging, name);
+                        File parent = target.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        fileOut = new FileOutputStream(target);
+                    }
+                    long entryBytes = 0;
+                    try {
+                        int n;
+                        while ((n = zip.read(buffer)) > 0) {
+                            entryBytes += n;
+                            total += n;
+                            if (entryBytes > cap) {
+                                throw new Exception("备份包中文件过大：" + name);
+                            }
+                            if (total > MAX_TOTAL_BYTES) {
+                                throw new Exception("备份包解压后过大，已拒绝恢复");
+                            }
+                            if (memory != null) memory.write(buffer, 0, n);
+                            else fileOut.write(buffer, 0, n);
+                        }
+                    } finally {
+                        if (fileOut != null) fileOut.close();
+                    }
+                    if (name.equals("manifest.json")) {
+                        manifest = new JSONObject(
+                                memory.toString(StandardCharsets.UTF_8.name()));
+                    } else if (name.equals("prefs.json")) {
+                        prefsJson = new JSONObject(
+                                memory.toString(StandardCharsets.UTF_8.name()));
+                    } else if (name.startsWith("subtitles/")) {
+                        stagedSubtitles.add(target);
+                    } else if (name.startsWith("posters/")) {
+                        stagedPosters.add(target);
+                    }
+                    zip.closeEntry();
+                }
+            }
+
+            if (manifest == null || !FORMAT.equals(manifest.optString("format"))) {
+                throw new Exception("这不是云盘影院的备份包");
+            }
+            int version = manifest.optInt("version", -1);
+            if (version < 1 || version > VERSION) {
+                throw new Exception("备份包版本 " + version + " 不受支持");
+            }
+            if (prefsJson == null) throw new Exception("备份包缺少 prefs.json");
+
+            // 先校验 prefs 全部合法，再动任何现有数据
+            Summary summary = new Summary();
+            SharedPreferences.Editor editor = ctx.getSharedPreferences("yunplayer",
+                    Context.MODE_PRIVATE).edit();
+            applyPrefs(prefsJson, editor, summary);
+            summary.subtitles = countSuffix(stagedSubtitles, ".srt");
+            summary.cueCaches = countSuffix(stagedSubtitles, ".cues.json");
+            summary.posters = stagedPosters.size();
+            summary.bytes = total;
+
+            // 文件落位（同名覆盖），最后才提交 prefs
+            moveInto(stagedSubtitles, new File(ctx.getFilesDir(), "subtitles"));
+            moveInto(stagedPosters, new File(ctx.getFilesDir(), "posters"));
+            if (!editor.commit()) throw new Exception("恢复设置时写入失败");
+            return summary;
+        } finally {
+            deleteRecursively(staging);
+        }
+    }
+
+    /** 白名单 + 类型/范围校验；不认识或不合法的键直接拒绝整个包。 */
+    private static void applyPrefs(JSONObject json, SharedPreferences.Editor editor,
+                                   Summary summary) throws Exception {
+        JSONArray names = json.names();
+        if (names == null) return;
+        for (int i = 0; i < names.length(); i++) {
+            String key = names.getString(i);
+            if (key.startsWith("star_")) {
+                int v = requireInt(json, key);
+                if (v < 1 || v > 5) throw badValue(key);
+                editor.putInt(key, v);
+                summary.stars++;
+            } else if (key.startsWith("pos_")) {
+                int v = requireInt(json, key);
+                if (v < 0) throw badValue(key);
+                editor.putInt(key, v);
+                summary.positions++;
+            } else if (key.startsWith("recent_")) {
+                long v = requireLong(json, key);
+                if (v <= 0) throw badValue(key);
+                editor.putLong(key, v);
+                summary.recents++;
+            } else if (key.equals("manual_posters")) {
+                JSONArray arr = json.optJSONArray(key);
+                if (arr == null) throw badValue(key);
+                Set<String> set = new HashSet<>();
+                for (int j = 0; j < arr.length(); j++) {
+                    String item = arr.optString(j, "");
+                    if (item.isEmpty()) throw badValue(key);
+                    set.add(item);
+                }
+                editor.putStringSet(key, set);
+            } else if (key.equals("selected_folders")
+                    || key.equals("library_json")) {
+                String v = json.optString(key, null);
+                if (v == null) throw badValue(key);
+                new JSONArray(v); // 必须是合法 JSON 数组
+                editor.putString(key, v);
+            } else if (key.equals("sort_mode")) {
+                int v = requireInt(json, key);
+                if (v < 0 || v > 3) throw badValue(key);
+                editor.putInt(key, v);
+            } else if (key.equals("subtitle_text_size")) {
+                float v = requireFloat(json, key);
+                if (v < 8f || v > 48f) throw badValue(key);
+                editor.putFloat(key, v);
+            } else if (key.equals("subtitle_bottom_frac")) {
+                float v = requireFloat(json, key);
+                if (v < 0f || v > 1f) throw badValue(key);
+                editor.putFloat(key, v);
+            } else if (key.equals("player_brightness")) {
+                float v = requireFloat(json, key);
+                if (v < 0f || v > 1f) throw badValue(key);
+                editor.putFloat(key, v);
+            } else if (key.startsWith("novel_bookmarks_")) {
+                if (!isSha1Name(key.substring("novel_bookmarks_".length()),
+                        "")) {
+                    throw badValue(key);
+                }
+                String v = json.optString(key, null);
+                if (v == null || v.length() > 200000) throw badValue(key);
+                if (!v.isEmpty()) {
+                    for (String item : v.split("\n")) {
+                        String[] parts = item.split("\\|", 4);
+                        if (parts.length != 4) throw badValue(key);
+                        try {
+                            if (Integer.parseInt(parts[0]) < 0
+                                    || Double.parseDouble(parts[1]) < 0
+                                    || Double.parseDouble(parts[1]) > 1
+                                    || Long.parseLong(parts[3]) <= 0) {
+                                throw badValue(key);
+                            }
+                        } catch (NumberFormatException e) {
+                            throw badValue(key);
+                        }
+                    }
+                }
+                editor.putString(key, v);
+            } else if (key.startsWith("novel_cover_off_")) {
+                if (!isSha1Name(key.substring("novel_cover_off_".length()),
+                        "")) {
+                    throw badValue(key);
+                }
+                editor.putInt(key, requireInt(json, key));
+            } else if (key.startsWith("manga_prog_")
+                    || key.startsWith("novel_prog_")) {
+                String prefix = key.startsWith("manga_prog_")
+                        ? "manga_prog_" : "novel_prog_";
+                if (!isSha1Name(key.substring(prefix.length()), "")) {
+                    throw badValue(key);
+                }
+                String v = json.optString(key, null);
+                if (v == null) throw badValue(key);
+                String[] parts = v.split("\\|");
+                if (parts.length != 4 || parts[0].isEmpty()) throw badValue(key);
+                try {
+                    // 漫画进度 parts[1] 是页码整数，小说进度是滚动比例小数
+                    double second = Double.parseDouble(parts[1]);
+                    if (second < 0
+                            || Integer.parseInt(parts[2]) < 0
+                            || Long.parseLong(parts[3]) <= 0) {
+                        throw badValue(key);
+                    }
+                } catch (NumberFormatException e) {
+                    throw badValue(key);
+                }
+                editor.putString(key, v);
+                summary.mangaProgress++;
+            } else if (key.equals("manga_root_id")
+                    || key.equals("manga_root_name")
+                    || key.equals("novel_root_id")
+                    || key.equals("novel_root_name")) {
+                String v = json.optString(key, null);
+                if (v == null || v.isEmpty() || v.length() > 512) {
+                    throw badValue(key);
+                }
+                editor.putString(key, v);
+            } else if (key.equals("manga_mode")
+                    || key.equals("novel_theme")) {
+                int v = requireInt(json, key);
+                if (v < 0 || v > 2) throw badValue(key);
+                editor.putInt(key, v);
+            } else if (key.equals("novel_cover_seed")) {
+                editor.putInt(key, requireInt(json, key));
+            } else if (key.equals("novel_font_size")) {
+                float v = requireFloat(json, key);
+                if (v < 12f || v > 32f) throw badValue(key);
+                editor.putFloat(key, v);
+            } else if (key.equals("subtitle_locked")) {
+                Object v = json.opt(key);
+                if (!(v instanceof Boolean)) throw badValue(key);
+                editor.putBoolean(key, (Boolean) v);
+            } else {
+                // 含 auth_enc / bailian_key_enc 在内的未知键一律拒绝
+                throw new Exception("备份包包含不允许的设置项：" + key);
+            }
+        }
+    }
+
+    private static Exception badValue(String key) {
+        return new Exception("备份包中设置项不合法：" + key);
+    }
+
+    private static int requireInt(JSONObject json, String key) throws Exception {
+        Object v = json.opt(key);
+        if (!(v instanceof Number)) throw badValue(key);
+        double d = ((Number) v).doubleValue();
+        if (d != Math.floor(d) || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) {
+            throw badValue(key);
+        }
+        return (int) d;
+    }
+
+    private static long requireLong(JSONObject json, String key) throws Exception {
+        Object v = json.opt(key);
+        if (!(v instanceof Number)) throw badValue(key);
+        return ((Number) v).longValue();
+    }
+
+    private static float requireFloat(JSONObject json, String key) throws Exception {
+        Object v = json.opt(key);
+        if (!(v instanceof Number)) throw badValue(key);
+        float f = ((Number) v).floatValue();
+        if (Float.isNaN(f) || Float.isInfinite(f)) throw badValue(key);
+        return f;
+    }
+
+    /**
+     * 只允许固定结构，且字幕/封面文件名必须是 sha1 十六进制，
+     * 从源头挡住 ../ 路径穿越和任意文件写入。
+     */
+    static boolean isAllowedEntry(String name) {
+        if (name == null) return false;
+        if (name.equals("manifest.json") || name.equals("prefs.json")) return true;
+        if (name.startsWith("subtitles/")) {
+            String base = name.substring("subtitles/".length());
+            return isSha1Name(base, ".srt") || isSha1Name(base, ".cues.json");
+        }
+        if (name.startsWith("posters/")) {
+            return isSha1Name(name.substring("posters/".length()), ".jpg");
+        }
+        return false;
+    }
+
+    private static boolean isSha1Name(String base, String suffix) {
+        if (!base.endsWith(suffix)) return false;
+        String stem = base.substring(0, base.length() - suffix.length());
+        if (stem.length() != 40) return false;
+        for (int i = 0; i < stem.length(); i++) {
+            char c = stem.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    // ---------------- 工具 ----------------
+
+    private static List<File> listFiles(File dir, String... suffixes) {
+        List<File> out = new ArrayList<>();
+        File[] files = dir.listFiles();
+        if (files == null) return out;
+        for (File f : files) {
+            if (!f.isFile() || f.length() == 0) continue;
+            for (String suffix : suffixes) {
+                if (f.getName().endsWith(suffix)
+                        && isAllowedEntry((suffix.equals(".jpg") ? "posters/"
+                        : "subtitles/") + f.getName())) {
+                    out.add(f);
+                    break;
+                }
+            }
+        }
+        out.sort((a, b) -> a.getName().compareTo(b.getName()));
+        return out;
+    }
+
+    private static int countSuffix(List<File> files, String suffix) {
+        int n = 0;
+        for (File f : files) if (f.getName().endsWith(suffix)) n++;
+        return n;
+    }
+
+    private static void moveInto(List<File> staged, File destDir) throws Exception {
+        if (staged.isEmpty()) return;
+        if (!destDir.exists() && !destDir.mkdirs()) {
+            throw new Exception("无法创建目录：" + destDir.getName());
+        }
+        byte[] buffer = new byte[64 * 1024];
+        for (File src : staged) {
+            File dest = new File(destDir, src.getName());
+            File tmp = new File(destDir, src.getName() + ".restore-tmp");
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = new FileOutputStream(tmp)) {
+                int n;
+                while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
+            }
+            if (!tmp.renameTo(dest)) {
+                tmp.delete();
+                throw new Exception("恢复文件失败：" + src.getName());
+            }
+        }
+    }
+
+    private static void writeEntry(ZipOutputStream zip, String name, byte[] data)
+            throws Exception {
+        zip.putNextEntry(new ZipEntry(name));
+        zip.write(data);
+        zip.closeEntry();
+    }
+
+    private static void writeFileEntry(ZipOutputStream zip, String name, File file)
+            throws Exception {
+        zip.putNextEntry(new ZipEntry(name));
+        byte[] buffer = new byte[64 * 1024];
+        try (InputStream in = new FileInputStream(file)) {
+            int n;
+            while ((n = in.read(buffer)) > 0) zip.write(buffer, 0, n);
+        }
+        zip.closeEntry();
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) deleteRecursively(child);
+        }
+        file.delete();
+    }
+
+    private static class CountingOutputStream extends OutputStream {
+        private final OutputStream delegate;
+        long count;
+
+        CountingOutputStream(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public void write(int b) throws java.io.IOException {
+            delegate.write(b);
+            count++;
+        }
+
+        @Override public void write(byte[] b, int off, int len)
+                throws java.io.IOException {
+            delegate.write(b, off, len);
+            count += len;
+        }
+
+        @Override public void flush() throws java.io.IOException {
+            delegate.flush();
+        }
+
+        @Override public void close() throws java.io.IOException {
+            delegate.close();
+        }
+    }
+}

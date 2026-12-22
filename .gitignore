@@ -1,0 +1,18 @@
+# 签名密钥：绝不提交
+signing.keystore
+*.keystore
+*.jks
+
+# 构建产物与工具链
+build/
+dist/
+toolchain/
+*.apk
+*.aab
+
+# 第三方二进制（fetch-deps.sh 下载）
+thirdparty/
+
+# 本地杂项
+*.log
+.DS_Store
