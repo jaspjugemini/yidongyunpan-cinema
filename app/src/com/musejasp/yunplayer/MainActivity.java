@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -30,6 +31,7 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -91,8 +93,17 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         VideoCache.init(this);
-        // 本地朗读已移除：自动清理旧版下载的模型，释放约140MB
-        new Thread(() -> NovelTts.cleanupLocalModel(this)).start();
+        // 旧本地朗读模型清理（释放约140MB）
+        new Thread(() -> {
+            File model = new File(getFilesDir(), "tts-model");
+            File[] kids = model.listFiles();
+            if (kids != null) for (File k : kids) {
+                File[] sub = k.listFiles();
+                if (sub != null) for (File f : sub) f.delete();
+                k.delete();
+            }
+            model.delete();
+        }).start();
         android.content.SharedPreferences prefs =
                 getSharedPreferences("yunplayer", MODE_PRIVATE);
         if (prefs.getInt("poster_fail_version", 0) != 15) {
@@ -1066,6 +1077,26 @@ public class MainActivity extends Activity {
         animatePageTo(tab);
     }
 
+    /**
+     * 横竖屏切换：Activity 不重建（configChanges），三页容器页宽变了，
+     * 旧 scrollX 像素停在两页之间，漫画/小说阅读器横屏只占右半屏、
+     * 左侧露出视频页。吸附到当前页并按新宽度重算偏移，再通知各页
+     * 按新宽度重排（条漫行高、阅读器铺满）。
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (pageAnimator != null) pageAnimator.cancel();
+        tabDragging = false;
+        pageFraction = currentTab;
+        if (pager != null) {
+            pager.post(() -> pager.scrollToPageFraction(currentTab));
+        }
+        if (tabBarView != null) tabBarView.setTabPosition(currentTab);
+        if (mangaPage != null) mangaPage.onHostConfigurationChanged();
+        if (novelPage != null) novelPage.onHostConfigurationChanged();
+    }
+
     private void animatePageTo(int tab) {
         if (pageAnimator != null) pageAnimator.cancel();
         float start = pageFraction;
@@ -1350,7 +1381,8 @@ public class MainActivity extends Activity {
                 .setMessage("备份包含打星、播放进度、近期浏览、选定文件夹、"
                         + "字幕设置、已生成的字幕与识别缓存、封面图。\n\n"
                         + "不包含移动云盘授权和百炼密钥（换机后重新登录、重新填），"
-                        + "也不包含播放缓存和识别模型。\n\n"
+                        + "也不包含播放缓存和识别模型"
+                        + "（听书进度包含，音频包需重新导入）。\n\n"
                         + "选个位置保存 zip，建议再存一份到云盘。")
                 .setPositiveButton("选位置保存", (d, w) -> {
                     Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -1423,6 +1455,13 @@ public class MainActivity extends Activity {
                     loadCachedLibrary();
                     applyFilter();
                     if (adapter != null) adapter.notifyDataSetChanged();
+                    // 已初始化的漫画页按恢复出的新根刷新书架与标题
+                    if (mangaPage != null) {
+                        mangaPage.refreshAfterBackupRestore();
+                    }
+                    if (novelPage != null) {
+                        novelPage.refreshAfterBackupRestore();
+                    }
                     new AlertDialog.Builder(this)
                             .setTitle("恢复完成")
                             .setMessage(summary.describe()
@@ -1440,6 +1479,8 @@ public class MainActivity extends Activity {
     private void showCacheManager() {
         new Thread(() -> {
             java.util.List<VideoCache.Entry> cached = VideoCache.listCached();
+            cached.sort((a, b) -> Long.compare(
+                    b.cachedBytes(), a.cachedBytes()));
             long total = 0;
             for (VideoCache.Entry e : cached) total += e.cachedBytes();
             final long totalBytes = total;
@@ -1468,7 +1509,7 @@ public class MainActivity extends Activity {
                 items[cached.size()] = "🗑 清除全部缓存";
                 Ui.listDialog(this,
                         "播放缓存（共 " + VideoCache.formatBytes(totalBytes)
-                                + "，不设上限）",
+                                + "，按占用从大到小）",
                         items, -1, which -> {
                             if (which == cached.size()) {
                                 new AlertDialog.Builder(this)

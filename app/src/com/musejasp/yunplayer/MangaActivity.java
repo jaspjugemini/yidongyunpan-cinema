@@ -6,7 +6,11 @@ import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -17,6 +21,7 @@ import android.view.ViewGroup;
 import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridView;
@@ -43,6 +48,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -84,6 +90,24 @@ public class MangaActivity extends PageController {
                 }
             });
     private final Map<String, Float> aspects = new ConcurrentHashMap<>();
+    /** 动图页绑定：ImageView -> 当前绑的页与动画 drawable。
+     *  弱键，条漫行滚走回收后自动清掉，不串图不泄漏。 */
+    private final Map<ImageView, AnimBinding> animBindings =
+            new WeakHashMap<>();
+    private static final int ANIM_STRIP = 0;
+    private static final int ANIM_SINGLE = 1;
+
+    private static class AnimBinding {
+        String fileId;
+        int kind;
+        int generation;
+        Drawable drawable;
+        boolean listenerAdded;
+        volatile boolean decoding;
+    }
+    /** fileId -> 是不是动图，嗅探结果缓存，静态页不反复扫文件。 */
+    private final Map<String, Boolean> animatedKnown =
+            new ConcurrentHashMap<>();
 
     private enum Screen { PICK_ROOT, LIBRARY, CHAPTERS, READER }
     private int openToken = 0;
@@ -97,6 +121,11 @@ public class MangaActivity extends PageController {
     private BaseAdapter browseAdapter;
     private TextView browsePathView;
     private TextView browseStatus;
+    /** 多选漫画根目录：fileId -> 路径，确认前只是草稿，返回不生效。 */
+    private final LinkedHashMap<String, String> pickedRoots =
+            new LinkedHashMap<>();
+    private Button pickConfirmBtn;
+    private Button pickCurrentBtn;
 
     // 书架
     private List<YunClient.Entry> comics = new ArrayList<>();
@@ -117,11 +146,29 @@ public class MangaActivity extends PageController {
     private int frozenLibraryOffset = 0;
     private int libraryScrollOffset = 0;
     private int chapterScrollPos = 0;
+    private int chapterScrollOffset = 0;
+    /** chapterScrollPos 属于哪部漫画：跨漫画不串用。 */
+    private String chapterScrollComicId = null;
+    /** 当前阅读器里实际显示的漫画/章节身份（startReader 时快照）。
+     *  未缓存章节加载中旧阅读器仍在屏上、chapterIndex 已切到新章，
+     *  存进度/标记必须按屏上旧章身份写，不能串到新章。 */
+    private String readerComicId = null;
+    private String readerChapterId = null;
+    private String readerChapterName = "";
+    private int readerChapterIndex = -1;
     private final java.util.Set<Integer> animatedChapterCards =
             new java.util.HashSet<>();
     private TextView libraryStatus;
+    private TextView librarySubView;
+    private Button sortButton;
     private String query = "";
     private boolean sortByRecent = false;
+    /** 当前 comics 对应的根集合指纹；与现选根不一致的缓存不装。 */
+    private String displayedRootsKey = "";
+    /** 书架加载代际：换根/恢复备份后旧异步结果作废。 */
+    private int libraryLoadToken = 0;
+    /** 恢复备份时不在书架层：下次回书架按新根重建。 */
+    private boolean backupRootsPending = false;
 
     // 章节/阅读
     private YunClient.Entry currentComic;
@@ -135,11 +182,16 @@ public class MangaActivity extends PageController {
     private BaseAdapter readerAdapter;
     private ZoomImageView pageImage;
     private FrameLayout readerRoot;
-    private FrameLayout zoomOverlay;
     private TextView pageLabel;
     private SeekBar pageSeek;
     private LinearLayout readerBars;
     private boolean barsVisible = true;
+    /** 阅读顶/底栏自动隐藏：呼出后几秒完全消失，不半透明遮内容。 */
+    private final Handler barsHandler = new Handler(Looper.getMainLooper());
+    private final Runnable hideBarsRunnable = () -> {
+        if (screen == Screen.READER) hideBars();
+    };
+    private boolean readerWasScrolling = false;
     private boolean seekFromUser = false;
     /** 流式列目录还没补齐：此时 pages 只是子集，下标不等于真实页码，
      *  不能按下标恢复/保存进度，等补齐后一次性定位。 */
@@ -152,9 +204,12 @@ public class MangaActivity extends PageController {
     private boolean readerFreshOpen = false;
     private int readerScrollState = AbsListView.OnScrollListener
             .SCROLL_STATE_IDLE;
-    private int zoomPageIndex = -1;
-    private String zoomPageId = null;
-    private TextView zoomLabel;
+    private Button markBtn;
+    /** 正在异步保存标记的页 id：连点不重复触发、不竞态写缩略图。 */
+    private final java.util.Set<String> markBusy =
+            new java.util.HashSet<>();
+    /** 从精彩画面总览点进来的待跳转标记，startReader 消费。 */
+    private MangaHighlights.Item pendingJump;
 
     public MangaActivity(MainActivity host) {
         super(host);
@@ -177,9 +232,45 @@ public class MangaActivity extends PageController {
         return true;
     }
 
+    /**
+     * 横竖切换：条漫行高按绑定时的屏幕宽度算，旋转后必须重绑
+     * 才能按新宽度铺满；锚定当前首行并按行高比例恢复偏移，
+     * 不跳页。单页模式 ZoomImageView 自行 onSizeChanged 重排。
+     */
+    @Override
+    public void onHostConfigurationChanged() {
+        if (screen != Screen.READER || pageMode
+                || readerList == null || readerAdapter == null
+                || pages.isEmpty()) {
+            return;
+        }
+        int first = Math.max(0, Math.min(
+                readerList.getFirstVisiblePosition(), pages.size() - 1));
+        View firstView = readerList.getChildAt(0);
+        float ratio = 0f;
+        if (firstView != null && firstView.getHeight() > 0) {
+            ratio = (float) -firstView.getTop() / firstView.getHeight();
+        }
+        final int anchor = first;
+        final float anchorRatio = ratio;
+        readerAdapter.notifyDataSetChanged();
+        readerList.post(() -> {
+            readerList.setSelectionFromTop(anchor, 0);
+            readerList.post(() -> {
+                View row = readerList.getChildAt(0);
+                if (row != null && row.getHeight() > 0
+                        && anchorRatio > 0f) {
+                    readerList.setSelectionFromTop(anchor,
+                            -Math.round(anchorRatio * row.getHeight()));
+                }
+            });
+        });
+    }
+
     @Override
     protected void onInit() {
         pageMode = prefs().getInt("manga_mode", 0) == 1;
+        sortByRecent = prefs().getBoolean("manga_sort_recent", false);
         libraryScrollPos = prefs().getInt("manga_library_scroll_pos", 0);
         libraryScrollOffset = prefs().getInt(
                 "manga_library_scroll_offset", 0);
@@ -196,7 +287,7 @@ public class MangaActivity extends PageController {
             finish();
             return;
         }
-        if (prefs().getString("manga_root_id", null) == null) {
+        if (mangaRoots().isEmpty()) {
             showPickRoot();
         } else {
             showLibrary();
@@ -281,18 +372,183 @@ public class MangaActivity extends PageController {
         host.switchToTab(tab);
     }
 
+    /** 清冻结/持久化书架位置（排序、搜索、换根后不被旧位置拽回）。 */
+    private void clearLibraryPosition() {
+        libraryScrollPos = 0;
+        libraryScrollOffset = 0;
+        frozenLibraryPos = 0;
+        frozenLibraryOffset = 0;
+        pendingLibraryRestore = false;
+        prefs().edit()
+                .putInt("manga_library_scroll_pos", 0)
+                .putInt("manga_library_scroll_offset", 0)
+                .apply();
+    }
+
+    /**
+     * 备份恢复后调用：已初始化的漫画页按恢复出的新根刷新
+     * 书架与标题；不在书架层时标记待刷新，回书架再重建，
+     * 不把正在看的阅读器/章节层顶掉。
+     */
+    public void refreshAfterBackupRestore() {
+        if (!initialized || client == null) return;
+        sortByRecent = prefs().getBoolean("manga_sort_recent", false);
+        if (sortButton != null) {
+            sortButton.setText(sortByRecent ? "最近阅读" : "按名称");
+        }
+        String key = rootsKey(effectiveRoots(mangaRoots()));
+        if (!key.equals(displayedRootsKey)) {
+            libraryLoadToken++;
+            displayedRootsKey = "";
+            cachedLibraryRoot = null;
+            cachedChaptersRoot = null;
+            comics = new ArrayList<>();
+            shownComics.clear();
+            query = "";
+            clearLibraryPosition();
+            if (screen == Screen.LIBRARY) {
+                backupRootsPending = false;
+                if (mangaRoots().isEmpty()) showPickRoot();
+                else showLibrary();
+            } else {
+                backupRootsPending = true;
+            }
+        } else if (screen == Screen.LIBRARY) {
+            if (librarySubView != null) {
+                librarySubView.setText("  " + mangaRootsLabel());
+            }
+            applyComicFilter();
+        }
+    }
+
     private float tabSwipeDownX;
     private android.widget.ImageView adjacentSnapshot;
     private int adjacentTab = -1;
     private float tabSwipeDownY;
 
 
-    // ---------------- 选漫画根目录 ----------------
+
+    /**
+     * 漫画根目录列表（可多个）。新键 manga_roots_json；
+     * 旧单选 manga_root_id 自动迁移为列表第一项。
+     */
+    private LinkedHashMap<String, String> mangaRoots() {
+        LinkedHashMap<String, String> roots = new LinkedHashMap<>();
+        String json = prefs().getString("manga_roots_json", null);
+        if (json != null) {
+            try {
+                org.json.JSONArray arr = new org.json.JSONArray(json);
+                for (int i = 0; i < arr.length(); i++) {
+                    org.json.JSONObject o = arr.getJSONObject(i);
+                    String id = o.optString("id");
+                    if (!id.isEmpty()) {
+                        roots.put(id, o.optString("path"));
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (roots.isEmpty()) {
+            String oldId = prefs().getString("manga_root_id", null);
+            if (oldId != null) {
+                roots.put(oldId,
+                        prefs().getString("manga_root_name", ""));
+            }
+        }
+        return roots;
+    }
+
+    /** 根集合指纹（只看 id 集合，顺序变化不算换根）。 */
+    private static String rootsKey(Map<String, String> roots) {
+        List<String> ids = new ArrayList<>(roots.keySet());
+        Collections.sort(ids);
+        return sha1(String.join("\n", ids));
+    }
+
+    /**
+     * 实际生效的根：勾了父文件夹又勾其子/后代文件夹时，
+     * 后代已被父文件夹覆盖，不再单独列（否则同一部漫画重复出卡）。
+     * 保存的勾选不变，取消父文件夹后子文件夹仍在。
+     */
+    private static LinkedHashMap<String, String> effectiveRoots(
+            Map<String, String> roots) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : roots.entrySet()) {
+            String path = e.getValue() == null ? "" : e.getValue();
+            boolean covered = false;
+            for (Map.Entry<String, String> other : roots.entrySet()) {
+                if (other.getKey().equals(e.getKey())) continue;
+                String op = other.getValue() == null
+                        ? "" : other.getValue();
+                if (!op.isEmpty() && path.startsWith(op + "/")) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) out.put(e.getKey(), e.getValue());
+        }
+        return out;
+    }
+
+    private void saveMangaRoots(LinkedHashMap<String, String> roots) {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            for (Map.Entry<String, String> e : roots.entrySet()) {
+                org.json.JSONObject o = new org.json.JSONObject();
+                o.put("id", e.getKey());
+                o.put("path", e.getValue());
+                arr.put(o);
+            }
+            SharedPreferences.Editor editor = prefs().edit()
+                    .putString("manga_roots_json", arr.toString());
+            // 旧单选键保留第一项，兼容旧备份/回退旧版
+            Map.Entry<String, String> first =
+                    roots.entrySet().iterator().next();
+            editor.putString("manga_root_id", first.getKey())
+                    .putString("manga_root_name", first.getValue());
+            editor.apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String mangaRootsLabel() {
+        LinkedHashMap<String, String> roots =
+                effectiveRoots(mangaRoots());
+        if (roots.isEmpty()) return "";
+        if (roots.size() == 1) {
+            return roots.values().iterator().next();
+        }
+        return roots.size() + " 个文件夹："
+                + String.join("、", roots.values());
+    }
+
+    private void updatePickButtons() {
+        if (pickConfirmBtn != null) {
+            int effective = effectiveRoots(pickedRoots).size();
+            pickConfirmBtn.setText(pickedRoots.isEmpty()
+                    ? "勾选文件夹后确认"
+                    : effective < pickedRoots.size()
+                            ? "确认使用这 " + effective
+                                    + " 个文件夹（父文件夹已包含子文件夹）"
+                            : "确认使用这 " + effective + " 个文件夹");
+        }
+        if (pickCurrentBtn != null) {
+            boolean cur = pickedRoots.containsKey(browseId);
+            pickCurrentBtn.setText(cur
+                    ? "☑ 当前文件夹已勾选（点取消）"
+                    : "☐ 勾选当前文件夹");
+            pickCurrentBtn.setEnabled(!"/".equals(browseId));
+        }
+    }
+
+    // ---------------- 选漫画根目录（可多选） ----------------
     private void showPickRoot() {
         screen = Screen.PICK_ROOT;
         folderStack.clear();
         browseId = "/";
         browsePath = "";
+        pickedRoots.clear();
+        pickedRoots.putAll(mangaRoots());
         LinearLayout root = pageRoot();
         LinearLayout pickTitleRow = new LinearLayout(this);
         pickTitleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -300,12 +556,14 @@ public class MangaActivity extends PageController {
         Button pickBack = smallButton("‹ 返回");
         pickBack.setOnClickListener(v -> exitPickRoot());
         pickTitleRow.addView(pickBack);
-        TextView pickTitle = text("选择漫画文件夹", 22, Ui.TEXT, true);
+        TextView pickTitle = text("选择漫画文件夹（可多选）", 20, Ui.TEXT, true);
         pickTitle.setPadding(dp(10), 0, 0, 0);
         pickTitleRow.addView(pickTitle);
         root.addView(pickTitleRow);
-        TextView hint = text("进入装漫画的那个文件夹（里面是一部部漫画的文件夹），"
-                + "然后点下面的按钮确认。", 13, Ui.MUTED, false);
+        TextView hint = text("勾选装漫画的文件夹（里面是一部部漫画的文件夹），"
+                + "可勾多个、不同层级都行；父文件夹已包含子文件夹，"
+                + "重复勾选不会重复显示。点文件夹名进入下一层，"
+                + "最后点确认。", 13, Ui.MUTED, false);
         hint.setPadding(0, dp(6), 0, dp(10));
         root.addView(hint);
         LinearLayout pathRow = new LinearLayout(this);
@@ -341,35 +599,81 @@ public class MangaActivity extends PageController {
             @Override
             public View getView(int position, View convert, ViewGroup parent) {
                 YunClient.Entry e = browseFolders.get(position);
-                TextView row = text("📁  " + e.name, 15, Ui.TEXT, false);
+                LinearLayout row = new LinearLayout(MangaActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setBackground(Ui.card(MangaActivity.this));
-                row.setPadding(dp(14), dp(14), dp(14), dp(14));
-                row.setOnClickListener(v -> {
+                row.setPadding(dp(8), dp(6), dp(8), dp(6));
+                CheckBox check = new CheckBox(MangaActivity.this);
+                check.setChecked(pickedRoots.containsKey(e.fileId));
+                check.setOnCheckedChangeListener((btn, checked) -> {
+                    String path = browsePath.isEmpty()
+                            ? e.name : browsePath + "/" + e.name;
+                    if (checked) pickedRoots.put(e.fileId, path);
+                    else pickedRoots.remove(e.fileId);
+                    updatePickButtons();
+                });
+                row.addView(check);
+                TextView name = text("📁  " + e.name, 15, Ui.TEXT, false);
+                name.setPadding(dp(4), dp(10), dp(4), dp(10));
+                name.setOnClickListener(v -> {
                     folderStack.push(new String[]{browseId, browsePath});
                     browseId = e.fileId;
                     browsePath = browsePath.isEmpty()
                             ? e.name : browsePath + "/" + e.name;
                     loadBrowse();
                 });
+                row.addView(name, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                TextView enter = text("进入 ›", 13, Ui.MUTED, false);
+                enter.setPadding(dp(8), dp(10), dp(8), dp(10));
+                enter.setOnClickListener(v -> name.performClick());
+                row.addView(enter);
                 return row;
             }
         };
         list.setAdapter(browseAdapter);
         root.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        Button confirm = smallButton("就用这个文件夹放漫画");
+        pickCurrentBtn = smallButton("☐ 勾选当前文件夹");
+        pickCurrentBtn.setOnClickListener(v -> {
+            if ("/".equals(browseId)) {
+                toast("先进入一个文件夹再勾选");
+                return;
+            }
+            if (pickedRoots.containsKey(browseId)) {
+                pickedRoots.remove(browseId);
+            } else {
+                pickedRoots.put(browseId, browsePath);
+            }
+            browseAdapter.notifyDataSetChanged();
+            updatePickButtons();
+        });
+        LinearLayout.LayoutParams curLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        curLp.topMargin = dp(10);
+        root.addView(pickCurrentBtn, curLp);
+        Button confirm = smallButton("确认使用这些文件夹");
+        pickConfirmBtn = confirm;
         confirm.setBackground(Ui.primaryButton(this));
         confirm.setTextColor(Ui.ON_ACCENT);
         confirm.setTextSize(15);
         confirm.setOnClickListener(v -> {
-            if ("/".equals(browseId)) {
-                toast("先进入装漫画的文件夹再确认");
+            if (pickedRoots.isEmpty()) {
+                toast("至少勾选一个装漫画的文件夹");
                 return;
             }
-            prefs().edit()
-                    .putString("manga_root_id", browseId)
-                    .putString("manga_root_name", browsePath)
+            saveMangaRoots(new LinkedHashMap<>(pickedRoots));
+            // 换根：旧书架缓存与持久化滚动位置一并失效，
+            // 新根为空/读不到时不拿旧根漫画冒充，重启也不跳旧位置
+            prefs().edit().remove("manga_roots_hash")
+                    .remove("manga_library_cache")
+                    .remove("manga_library_roots_key")
+                    .putInt("manga_library_scroll_pos", 0)
+                    .putInt("manga_library_scroll_offset", 0)
                     .apply();
+            libraryLoadToken++;
+            displayedRootsKey = "";
             // 换了文件夹：旧书架视图和数据作废，否则会一直显示旧文件夹
             cachedLibraryRoot = null;
             cachedChaptersRoot = null;
@@ -378,20 +682,26 @@ public class MangaActivity extends PageController {
             query = "";
             libraryScrollPos = 0;
             libraryScrollOffset = 0;
+            frozenLibraryPos = 0;
+            frozenLibraryOffset = 0;
+            chapterScrollPos = 0;
+            chapterScrollOffset = 0;
+            chapterScrollComicId = null;
             pendingLibraryRestore = false;
             showLibrary();
         });
         LinearLayout.LayoutParams confirmLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        confirmLp.topMargin = dp(10);
+        confirmLp.topMargin = dp(8);
         root.addView(confirm, confirmLp);
+        updatePickButtons();
         setContentView(root);
         loadBrowse();
     }
 
     /** 未确认就返回：原根目录不变，回书架（首次未选则回视频页）。 */
     private void exitPickRoot() {
-        if (prefs().getString("manga_root_id", null) != null) {
+        if (!mangaRoots().isEmpty()) {
             showLibrary();
         } else {
             finish();
@@ -400,6 +710,7 @@ public class MangaActivity extends PageController {
 
     private void loadBrowse() {
         browsePathView.setText(browsePath.isEmpty() ? "根目录" : browsePath);
+        updatePickButtons();
         browseStatus.setText("正在读取…");
         browseFolders = new ArrayList<>();
         browseAdapter.notifyDataSetChanged();
@@ -447,10 +758,29 @@ public class MangaActivity extends PageController {
     }
 
     private void showLibrary() {
+        barsHandler.removeCallbacks(hideBarsRunnable);
         // 离开阅读器/章节层即作废未完成的流式打开，
         // 后台回调不能再弹 toast 或改已离开的视图
         openToken++;
+        // 精彩画面跳转未完成就离开：作废它，免得之后手动打开
+        // 同一章被旧标记劫持到标记页、冲掉保存进度
+        pendingJump = null;
+        Screen prevScreen = screen;
         screen = Screen.LIBRARY;
+        if (backupRootsPending) {
+            // 恢复备份换了根：旧书架视图/数据作废，按新根重建
+            backupRootsPending = false;
+            cachedLibraryRoot = null;
+            cachedChaptersRoot = null;
+            comics = new ArrayList<>();
+            shownComics.clear();
+            query = "";
+            clearLibraryPosition();
+            if (mangaRoots().isEmpty()) {
+                showPickRoot();
+                return;
+            }
+        }
         if (cachedLibraryRoot != null) {
             // 复用已有书架视图，滚动位置原样保留（同视频页做法）
             if (cachedLibraryRoot.getParent() instanceof ViewGroup) {
@@ -463,10 +793,42 @@ public class MangaActivity extends PageController {
             cachedLibraryRoot.setAlpha(1f);
             cachedLibraryRoot.setScaleX(1f);
             cachedLibraryRoot.setScaleY(1f);
-            if (libraryAdapter != null) {
+            if (librarySubView != null) {
+                librarySubView.setText("  " + mangaRootsLabel());
+            }
+            boolean orderChanged = false;
+            if (sortByRecent
+                    && (prevScreen == Screen.READER
+                            || prevScreen == Screen.CHAPTERS)) {
+                // 最近阅读：回书架按最新进度重排；
+                // 顺序变了就回顶部，刚读的排最前且看得见，
+                // 不被打开前的冻结位置拽到旧处
+                List<String> before = new ArrayList<>();
+                for (YunClient.Entry e : shownComics) {
+                    before.add(e.fileId);
+                }
+                applyComicFilter();
+                if (before.size() != shownComics.size()) {
+                    orderChanged = true;
+                } else {
+                    for (int i = 0; i < before.size(); i++) {
+                        if (!before.get(i).equals(
+                                shownComics.get(i).fileId)) {
+                            orderChanged = true;
+                            break;
+                        }
+                    }
+                }
+                if (orderChanged) clearLibraryPosition();
+            } else if (libraryAdapter != null) {
                 libraryAdapter.notifyDataSetChanged();
             }
-            restoreLibraryPosition();
+            if (orderChanged && libraryGrid != null) {
+                libraryGrid.post(() ->
+                        libraryGrid.setSelectionFromTop(0, 0));
+            } else {
+                restoreLibraryPosition();
+            }
             precaptureSnapshot();
             return;
         }
@@ -475,12 +837,31 @@ public class MangaActivity extends PageController {
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         titleRow.addView(text("漫画", 26, Ui.TEXT, true));
-        String rootName = prefs().getString("manga_root_name", "");
+        String rootName = mangaRootsLabel();
         TextView sub = text("  " + rootName, 12, Ui.MUTED, false);
+        librarySubView = sub;
         sub.setSingleLine(true);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         titleRow.addView(sub, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button highlightsBtn = smallButton("✦ 精彩画面");
+        highlightsBtn.setOnClickListener(v -> {
+            // 跳走前冻结当前书架位置，返回时回这里而不是
+            // 上次点漫画卡片的旧位置
+            if (libraryGrid != null) {
+                libraryScrollPos = libraryGrid
+                        .getFirstVisiblePosition();
+                View first = libraryGrid.getChildAt(0);
+                libraryScrollOffset = first == null ? 0 : first.getTop();
+                frozenLibraryPos = libraryScrollPos;
+                frozenLibraryOffset = libraryScrollOffset;
+                saveLibraryScroll();
+            }
+            MangaHighlights.showList(
+                    this, "全部精彩画面", MangaHighlights.list(this),
+                    true, this::jumpToHighlight);
+        });
+        titleRow.addView(highlightsBtn);
         root.addView(titleRow);
 
         LinearLayout actions = new LinearLayout(this);
@@ -501,17 +882,21 @@ public class MangaActivity extends PageController {
         });
         actions.addView(refresh, weightLp(8));
         Button sort = smallButton(sortByRecent ? "最近阅读" : "按名称");
+        sortButton = sort;
         sort.setOnClickListener(v -> {
             sortByRecent = !sortByRecent;
+            prefs().edit().putBoolean("manga_sort_recent", sortByRecent)
+                    .apply();
             sort.setText(sortByRecent ? "最近阅读" : "按名称");
+            clearLibraryPosition();
             applyComicFilter();
             if (libraryGrid != null) libraryGrid.setSelection(0);
         });
         actions.addView(sort, weightLp(8));
-        Button change = smallButton("换文件夹");
+        Button change = smallButton("文件夹");
         change.setOnClickListener(v -> showPickRoot());
         actions.addView(change, weightLp(8));
-        Button clear = smallButton("清缓存");
+        Button clear = smallButton("缓存");
         clear.setOnClickListener(v -> confirmClearCache());
         actions.addView(clear, weightLp(8));
 
@@ -527,6 +912,7 @@ public class MangaActivity extends PageController {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
                 query = s.toString().trim().toLowerCase(Locale.ROOT);
+                clearLibraryPosition();
                 applyComicFilter();
                 if (libraryGrid != null) libraryGrid.setSelection(0);
             }
@@ -645,9 +1031,10 @@ public class MangaActivity extends PageController {
         name.setPadding(dp(2), dp(6), dp(2), 0);
         card.addView(name);
         List<YunClient.Entry> group = mergedGroups.get(comic.fileId);
-        // 一级目录统一只写已读百分比（合并漫画按整部算），未读灰色标明
+        // 有二级目录（合并漫画）一级黄字只写共多少章，不写百分比；
+        // 单本仍写已读百分比，未读灰色标明
         String progress = group != null
-                ? mergedProgressLabel(comic, group)
+                ? "共 " + group.size() + " 章"
                 : progressLabel(comic.fileId);
         boolean hasProgress = !progress.isEmpty();
         TextView p = text(hasProgress ? progress : "未读", 11,
@@ -673,8 +1060,8 @@ public class MangaActivity extends PageController {
                 new LinkedHashMap<>();
         for (YunClient.Entry folder : folders) {
             // 严格按文件名前 3 个字符分组，不做任何清洗：
-            // 《示例漫画甲》各章前3字都是「《示例」，
-            // 「示例漫画乙」前3字是「示例漫」，不会并到一起。
+            // 《示例漫画》各章前3字都是「《示例」，
+            // 「示例外传」前3字是「示例外」，不会并到一起。
             String name = folder.name;
             String key = name.length() > 3 ? name.substring(0, 3) : name;
             groups.computeIfAbsent(key, k -> new ArrayList<>()).add(folder);
@@ -763,7 +1150,21 @@ public class MangaActivity extends PageController {
             candidates.add(new RandomPicker.Candidate(
                     comic.fileId, comic.name, subtitle,
                     cover -> loadCover(comic, cover),
-                    () -> openComic(comic)));
+                    () -> {
+                        // 与点卡片一样冻结书架位置，返回时回原处；
+                        // 弹窗时 grid 还在就取实时位置，取不到用已存的
+                        if (libraryGrid != null) {
+                            libraryScrollPos = libraryGrid
+                                    .getFirstVisiblePosition();
+                            View first = libraryGrid.getChildAt(0);
+                            libraryScrollOffset = first == null
+                                    ? 0 : first.getTop();
+                        }
+                        frozenLibraryPos = libraryScrollPos;
+                        frozenLibraryOffset = libraryScrollOffset;
+                        saveLibraryScroll();
+                        openComic(comic);
+                    }));
         }
         RandomPicker.show(this, "🎲 随机来一部", "random_last_manga",
                 preferUnread
@@ -805,10 +1206,33 @@ public class MangaActivity extends PageController {
      * 绝不清空。forceFull（长按刷新）跳过哈希比对强制重建。
      */
     private void loadLibrary(boolean forceFull) {
-        // 先显示上次的书架缓存，网络失败也不空白
+        LinkedHashMap<String, String> roots =
+                effectiveRoots(mangaRoots());
+        final String key = rootsKey(roots);
+        final int token = ++libraryLoadToken;
+        // 先显示上次的书架缓存（无感打开），但缓存必须与当前
+        // 根集合匹配：换根后旧缓存不装，不拿旧根漫画冒充新根
         try {
             String cached = prefs().getString("manga_library_cache", "");
-            if (cached != null && !cached.isEmpty() && comics.isEmpty()) {
+            boolean cacheMatches = key.equals(prefs().getString(
+                    "manga_library_roots_key", ""));
+            if (!cacheMatches) {
+                // v98 及以前的缓存没有根集合键：用旧内容哈希里
+                // 记录的根 id 集合核对，对得上才装
+                String oldHash = prefs().getString(
+                        "manga_roots_hash", "");
+                if (!oldHash.isEmpty()) {
+                    java.util.Set<String> oldIds =
+                            new java.util.HashSet<>();
+                    for (String part : oldHash.split(";")) {
+                        int eq = part.indexOf('=');
+                        if (eq > 0) oldIds.add(part.substring(0, eq));
+                    }
+                    cacheMatches = oldIds.equals(roots.keySet());
+                }
+            }
+            if (cacheMatches && cached != null && !cached.isEmpty()
+                    && comics.isEmpty()) {
                 org.json.JSONArray arr = new org.json.JSONArray(cached);
                 List<YunClient.Entry> folders = new ArrayList<>();
                 for (int i = 0; i < arr.length(); i++) {
@@ -820,40 +1244,126 @@ public class MangaActivity extends PageController {
                     folders.add(e);
                 }
                 comics = mergeChapterFolders(folders);
+                displayedRootsKey = key;
                 applyComicFilter();
             }
         } catch (Exception ignored) {
         }
         libraryStatus.setText("正在核对漫画文件夹…");
-        String rootId = prefs().getString("manga_root_id", "/");
         ioPool.execute(() -> {
             try {
-                List<YunClient.Entry> folders = new ArrayList<>();
-                List<YunClient.Entry> rootImages = new ArrayList<>();
-                List<YunClient.Entry> rootEntries =
-                        client.listEntries(rootId);
-                String rootHash = ScanCache.childHash(rootEntries);
-                boolean unchanged = !forceFull && !comics.isEmpty()
-                        && rootHash.equals(prefs().getString(
-                                "manga_root_hash", ""));
-                if (unchanged) {
-                    runOnUiThread(() -> libraryStatus.setText(
-                            "共 " + comics.size()
-                                    + " 部漫画（已核对，无变化，"
-                                    + "长按刷新可全量）"));
+                // 每根单独收集，全部成功才替换书架/写缓存；
+                // 任一根失败保留上次完整书架，不用部分结果覆盖
+                Map<String, List<YunClient.Entry>> perRoot =
+                        new LinkedHashMap<>();
+                StringBuilder hashParts = new StringBuilder();
+                List<String> failedNames = new ArrayList<>();
+                for (Map.Entry<String, String> root : roots.entrySet()) {
+                    List<YunClient.Entry> rootEntries;
+                    try {
+                        rootEntries = client.listEntries(root.getKey());
+                    } catch (Exception e) {
+                        String path = root.getValue() == null
+                                ? "" : root.getValue();
+                        failedNames.add(path.isEmpty()
+                                ? root.getKey() : path);
+                        continue;
+                    }
+                    hashParts.append(root.getKey()).append('=')
+                            .append(ScanCache.childHash(rootEntries))
+                            .append(';');
+                    List<YunClient.Entry> subFolders = new ArrayList<>();
+                    int rootImages = 0;
+                    for (YunClient.Entry e : rootEntries) {
+                        if (e.folder) subFolders.add(e);
+                        else if (isImage(e.name)) rootImages++;
+                    }
+                    if (subFolders.isEmpty() && rootImages > 0) {
+                        // 根里直接是图片：这个根本身就是一部漫画
+                        YunClient.Entry self = new YunClient.Entry();
+                        self.fileId = root.getKey();
+                        String path = root.getValue();
+                        int slash = path == null ? -1
+                                : path.lastIndexOf('/');
+                        self.name = path == null || path.isEmpty()
+                                ? "漫画"
+                                : slash >= 0
+                                        ? path.substring(slash + 1)
+                                        : path;
+                        if (self.name.isEmpty()) self.name = "漫画";
+                        self.folder = true;
+                        subFolders.add(self);
+                    }
+                    perRoot.put(root.getKey(), subFolders);
+                }
+                if (!failedNames.isEmpty()) {
+                    // 部分/全部失败：书架与缓存原样保留，只报没读到的
+                    final String names =
+                            String.join("、", failedNames);
+                    runOnUiThread(() -> {
+                        if (token != libraryLoadToken) return;
+                        libraryStatus.setText(comics.isEmpty()
+                                ? "没读到漫画文件夹：" + names
+                                        + "（点刷新重试）"
+                                : "没读到 " + failedNames.size()
+                                        + " 个文件夹（" + names
+                                        + "），已保留上次完整书架，"
+                                        + "点刷新重试");
+                    });
                     return;
                 }
-                for (YunClient.Entry e : rootEntries) {
-                    if (e.folder) folders.add(e);
-                    else if (isImage(e.name)) rootImages.add(e);
+                // 父子根兜底去重：某根若已作为子文件夹出现在
+                // 另一根的列表里（路径记录失效时），它的内容
+                // 已被父根那张卡覆盖，不再重复列
+                java.util.Set<String> coveredRoots =
+                        new java.util.HashSet<>();
+                for (Map.Entry<String, List<YunClient.Entry>> e
+                        : perRoot.entrySet()) {
+                    for (YunClient.Entry sub : e.getValue()) {
+                        if (!sub.fileId.equals(e.getKey())
+                                && perRoot.containsKey(sub.fileId)) {
+                            coveredRoots.add(sub.fileId);
+                        }
+                    }
                 }
-                if (folders.isEmpty() && !rootImages.isEmpty()) {
-                    YunClient.Entry self = new YunClient.Entry();
-                    self.fileId = rootId;
-                    self.name = prefs().getString("manga_root_name", "漫画");
-                    self.folder = true;
-                    folders.add(self);
+                List<YunClient.Entry> folders = new ArrayList<>();
+                Set<String> seenIds = new java.util.HashSet<>();
+                for (Map.Entry<String, List<YunClient.Entry>> e
+                        : perRoot.entrySet()) {
+                    if (coveredRoots.contains(e.getKey())) continue;
+                    for (YunClient.Entry sub : e.getValue()) {
+                        if (seenIds.add(sub.fileId)) folders.add(sub);
+                    }
                 }
+                String rootsHash = hashParts.toString();
+                boolean unchanged = !forceFull && !comics.isEmpty()
+                        && key.equals(displayedRootsKey)
+                        && rootsHash.equals(prefs().getString(
+                                "manga_roots_hash", ""));
+                if (unchanged) {
+                    runOnUiThread(() -> {
+                        if (token != libraryLoadToken) return;
+                        libraryStatus.setText(
+                                "共 " + comics.size()
+                                        + " 部漫画（已核对，无变化，"
+                                        + "长按刷新可全量）");
+                    });
+                    return;
+                }
+                if (folders.isEmpty() && !comics.isEmpty()
+                        && !forceFull && key.equals(displayedRootsKey)) {
+                    // 同一根集合核对为空（疑似接口抽风）：保留
+                    // 本地书架且不写缓存；换了新根则下面照常
+                    // 显示空，不冒充旧根
+                    runOnUiThread(() -> {
+                        if (token != libraryLoadToken) return;
+                        libraryStatus.setText(
+                                "核对结果为空，已保留本地书架"
+                                        + "（长按刷新全量复核）");
+                    });
+                    return;
+                }
+                // 全部成功才写缓存/哈希/根集合键
                 try {
                     org.json.JSONArray arr = new org.json.JSONArray();
                     for (YunClient.Entry e : folders) {
@@ -862,22 +1372,18 @@ public class MangaActivity extends PageController {
                         o.put("name", e.name);
                         arr.put(o);
                     }
-                    prefs().edit().putString("manga_library_cache",
-                            arr.toString()).apply();
+                    prefs().edit()
+                            .putString("manga_library_cache",
+                                    arr.toString())
+                            .putString("manga_roots_hash", rootsHash)
+                            .putString("manga_library_roots_key", key)
+                            .apply();
                 } catch (Exception ignored) {
                 }
-                if (folders.isEmpty() && !comics.isEmpty() && !forceFull) {
-                    // 增量核对说全删了但本地原有书架：不采信这次空结果，
-                    // 保留旧书架提示全量复核，防接口异常误删
-                    runOnUiThread(() -> libraryStatus.setText(
-                            "核对结果为空，已保留本地书架"
-                                    + "（长按刷新全量复核）"));
-                    return;
-                }
-                prefs().edit().putString("manga_root_hash", rootHash)
-                        .apply();
-                List<YunClient.Entry> merged = mergeChapterFolders(folders);
+                List<YunClient.Entry> merged =
+                        mergeChapterFolders(folders);
                 runOnUiThread(() -> {
+                    if (token != libraryLoadToken) return;
                     boolean same = comics.size() == merged.size();
                     if (same) {
                         for (int i = 0; i < comics.size(); i++) {
@@ -890,13 +1396,13 @@ public class MangaActivity extends PageController {
                             }
                         }
                     }
-                    // 增量更新保留滚动位置
                     int pos = libraryGrid == null ? 0
                             : libraryGrid.getFirstVisiblePosition();
                     View firstChild = libraryGrid == null ? null
                             : libraryGrid.getChildAt(0);
                     int offset = firstChild == null ? 0 : firstChild.getTop();
                     comics = merged;
+                    displayedRootsKey = key;
                     if (!same) {
                         applyComicFilter();
                         if (libraryGrid != null && pos > 0) {
@@ -907,13 +1413,21 @@ public class MangaActivity extends PageController {
                                             offset));
                         }
                     }
-                    libraryStatus.setText("共 " + comics.size()
-                            + " 部漫画，点封面开始看");
+                    libraryStatus.setText(comics.isEmpty()
+                            ? "所选文件夹里没有漫画，点「文件夹」"
+                                    + "确认位置"
+                            : "共 " + comics.size()
+                                    + " 部漫画，点封面开始看");
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> libraryStatus.setText(comics.isEmpty()
-                        ? "读取失败：" + e.getMessage() + "（点刷新重试）"
-                        : "网络不通，显示的是上次的书架（点刷新重试）"));
+                runOnUiThread(() -> {
+                    if (token != libraryLoadToken) return;
+                    libraryStatus.setText(comics.isEmpty()
+                            ? "读取失败：" + e.getMessage()
+                                    + "（点刷新重试）"
+                            : "网络不通，显示的是上次的书架"
+                                    + "（点刷新重试）");
+                });
             }
         });
     }
@@ -927,8 +1441,12 @@ public class MangaActivity extends PageController {
             }
         }
         if (sortByRecent) {
-            Collections.sort(shownComics, (a, b) -> Long.compare(
-                    progressTime(b.fileId), progressTime(a.fileId)));
+            Collections.sort(shownComics, (a, b) -> {
+                long ta = recentTime(a);
+                long tb = recentTime(b);
+                if (ta != tb) return Long.compare(tb, ta);
+                return naturalCompare(a.name, b.name);
+            });
         } else {
             Collections.sort(shownComics,
                     (a, b) -> naturalCompare(a.name, b.name));
@@ -1041,6 +1559,30 @@ public class MangaActivity extends PageController {
                         runOnUiThread(() -> {
                             if (token != openToken) return;
                             chapters = foldersOf(snapshot);
+                            // 顶层有图片、同时有子章节，且精彩画面
+                            // 跳转目标是子章节：直接进目标章，
+                            // 不能静默停在顶层阅读器还留着 pending
+                            // 劫持下一次手动打开
+                            if (!readerStarted[0] && pendingJump != null
+                                    && comic.fileId.equals(
+                                            pendingJump.comicId)
+                                    && !comic.fileId.equals(
+                                            pendingJump.chapterId)) {
+                                int jumpIdx = chapterIndexOf(
+                                        pendingJump.chapterId);
+                                if (jumpIdx >= 0) {
+                                    cameFromChapters = true;
+                                    openChapterForJump(jumpIdx, true);
+                                    return;
+                                }
+                                if (!done) {
+                                    // 目标子章节可能还没流式列到，
+                                    // 等下一批再判定，不先开顶层
+                                    return;
+                                }
+                                pendingJump = null;
+                                toast("标记的章节找不到了，先打开这部漫画");
+                            }
                             chapterIndex = -1;
                             pagesIncomplete = !done;
                             if (!readerStarted[0]) {
@@ -1060,8 +1602,27 @@ public class MangaActivity extends PageController {
                                     foldersOf(snapshot);
                             if (!folders.isEmpty()) {
                                 chapters = folders;
-                                showChapters();
+                                // 从精彩画面总览跳进来：直接进对应章节，
+                                // 不停在章节列表
+                                int jumpIdx = pendingJump != null
+                                        && comic.fileId.equals(
+                                                pendingJump.comicId)
+                                        ? chapterIndexOf(
+                                                pendingJump.chapterId)
+                                        : -1;
+                                if (jumpIdx >= 0) {
+                                    cameFromChapters = true;
+                                    openChapterForJump(jumpIdx, true);
+                                } else {
+                                    boolean hadJump = pendingJump != null
+                                            && comic.fileId.equals(
+                                                    pendingJump.comicId);
+                                    showChapters();
+                                    if (hadJump) toast(
+                                            "标记的章节找不到了，先打开章节列表");
+                                }
                             } else {
+                                pendingJump = null;
                                 toast("这个文件夹里没有图片");
                             }
                         });
@@ -1077,6 +1638,7 @@ public class MangaActivity extends PageController {
                                 + " 页，退出重进可重试");
                     } else {
                         currentComic = prevComic;
+                        pendingJump = null;
                         toast("打开失败：" + e.getMessage());
                     }
                 });
@@ -1096,9 +1658,35 @@ public class MangaActivity extends PageController {
                 .start();
     }
 
+    /**
+     * 章节列表应停的位置：换了一部漫画就重置（有当前章则对齐
+     * 当前章，否则回顶部），不串用上一部的滚动位置；同一部
+     * 漫画保留刚才滚动到的位置，但当前章已不在保存的视口
+     * 范围内（跳章/上一章下一章后返回）时对齐当前章。
+     */
+    private int chapterListTargetPos() {
+        if (currentComic == null) return 0;
+        if (!currentComic.fileId.equals(chapterScrollComicId)) {
+            chapterScrollComicId = currentComic.fileId;
+            chapterScrollPos = chapterIndex >= 0 ? chapterIndex : 0;
+            chapterScrollOffset = 0;
+            return chapterScrollPos;
+        }
+        if (chapterIndex >= 0
+                && (chapterIndex < chapterScrollPos
+                        || chapterIndex > chapterScrollPos + 11)) {
+            chapterScrollPos = chapterIndex;
+            chapterScrollOffset = 0;
+        }
+        return Math.max(0, Math.min(chapterScrollPos,
+                Math.max(0, chapters.size() - 1)));
+    }
+
     private void showChapters() {
+        barsHandler.removeCallbacks(hideBarsRunnable);
         animatedChapterCards.clear();
         openToken++;
+        pendingJump = null;
         screen = Screen.CHAPTERS;
         cameFromChapters = true;
         if (cachedChaptersRoot != null && currentComic != null
@@ -1116,8 +1704,10 @@ public class MangaActivity extends PageController {
                 return;
             }
             if (chaptersGrid != null) {
-                final int pos = chapterScrollPos;
-                chaptersGrid.post(() -> chaptersGrid.setSelection(pos));
+                final int pos = chapterListTargetPos();
+                final int off = chapterScrollOffset;
+                chaptersGrid.post(() -> chaptersGrid
+                        .setSelectionFromTop(pos, off));
             }
             return;
         }
@@ -1190,29 +1780,71 @@ public class MangaActivity extends PageController {
             @Override
             public void onScroll(AbsListView view, int first,
                     int visibleCount, int total) {
+                // 纯滚动也记位置（含行内偏移）：不点章节、
+                // 返回书架再进来也停在刚才滚到的地方。
+                // 初次布局的 0 会被下面 post 的恢复位置覆盖回
+                if (currentComic != null && total > 0) {
+                    chapterScrollPos = first;
+                    View firstChild = view.getChildAt(0);
+                    chapterScrollOffset = firstChild == null
+                            ? 0 : firstChild.getTop();
+                    chapterScrollComicId = currentComic.fileId;
+                }
                 updateVisibleCovers(first, visibleCount, chapters);
             }
         });
-        grid.post(() -> grid.setSelection(chapterScrollPos));
+        final int targetPos = chapterListTargetPos();
+        final int targetOffset = chapterScrollOffset;
+        grid.post(() -> grid.setSelectionFromTop(targetPos,
+                targetOffset));
         grid.setOnItemClickListener((p, v, position, id) -> {
             chapterScrollPos = grid.getFirstVisiblePosition();
+            View firstChild = grid.getChildAt(0);
+            chapterScrollOffset = firstChild == null
+                    ? 0 : firstChild.getTop();
+            chapterScrollComicId = currentComic.fileId;
             openChapter(position, true);
         });
         root.addView(grid, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout bottomRow = new LinearLayout(this);
+        bottomRow.setOrientation(LinearLayout.HORIZONTAL);
         Button back = smallButton("‹ 回书架");
         back.setOnClickListener(v -> showLibrary());
+        bottomRow.addView(back, weightLp(0));
+        Button highlightsBtn = smallButton("✦ 精彩画面");
+        highlightsBtn.setOnClickListener(v -> {
+            if (chaptersGrid != null) {
+                chapterScrollPos = chaptersGrid
+                        .getFirstVisiblePosition();
+                View firstChild = chaptersGrid.getChildAt(0);
+                chapterScrollOffset = firstChild == null
+                        ? 0 : firstChild.getTop();
+                if (currentComic != null) {
+                    chapterScrollComicId = currentComic.fileId;
+                }
+            }
+            showComicHighlights();
+        });
+        bottomRow.addView(highlightsBtn, weightLp(8));
         LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
         backLp.topMargin = dp(10);
-        root.addView(back, backLp);
+        root.addView(bottomRow, backLp);
         cachedChaptersRoot = root;
         cachedChaptersComicId = currentComic.fileId;
         setContentView(root);
         bounceIn(root);
     }
 
+    /** 手动打开章节：作废未完成的精彩画面跳转，免得之后打开
+     *  目标章时被旧标记劫持到标记页。 */
     private void openChapter(int index, boolean resume) {
+        pendingJump = null;
+        openChapterForJump(index, resume);
+    }
+
+    private void openChapterForJump(int index, boolean resume) {
         final int prevChapterIndex = chapterIndex;
         final boolean prevIncomplete = pagesIncomplete;
         chapterIndex = index;
@@ -1245,6 +1877,7 @@ public class MangaActivity extends PageController {
                                 // 否则旧阅读器的进度会串存到这一章
                                 chapterIndex = prevChapterIndex;
                                 pagesIncomplete = prevIncomplete;
+                                pendingJump = null;
                                 toast("这一章里没有图片");
                             });
                         }
@@ -1274,6 +1907,7 @@ public class MangaActivity extends PageController {
                     } else {
                         chapterIndex = prevChapterIndex;
                         pagesIncomplete = prevIncomplete;
+                        pendingJump = null;
                         toast("打开失败：" + e.getMessage());
                     }
                 });
@@ -1281,11 +1915,24 @@ public class MangaActivity extends PageController {
         });
     }
 
-    /** 流式补页：按 fileId 锚定当前页（条漫/单页/放大层都锚），
+    /** 流式补页：按 fileId 锚定当前页（条漫/单页都锚），
      *  保留行内滚动偏移；补齐后一次性跳到保存页或第一页。 */
     private void appendPages(List<YunClient.Entry> images, boolean done) {
         if (screen != Screen.READER) return;
         pagesIncomplete = !done;
+        if (done) {
+            // 页表已补齐（images 为完整有序表）：修正标记真实页码
+            final String comicId = currentComic == null ? null
+                    : currentComic.fileId;
+            final String chapterId = currentChapterId();
+            final List<String> ids = new ArrayList<>();
+            for (YunClient.Entry page : images) ids.add(page.fileId);
+            if (comicId != null) {
+                ioPool.execute(() -> MangaHighlights
+                        .correctPageIndexes(this, comicId, chapterId,
+                                ids));
+            }
+        }
         String anchorId = currentPage >= 0 && currentPage < pages.size()
                 ? pages.get(currentPage).fileId : null;
         int firstVisible = -1;
@@ -1354,18 +2001,6 @@ public class MangaActivity extends PageController {
                 }
             }
         }
-        if (zoomOverlay != null && zoomPageId != null) {
-            for (int i = 0; i < pages.size(); i++) {
-                if (zoomPageId.equals(pages.get(i).fileId)) {
-                    zoomPageIndex = i;
-                    if (zoomLabel != null) {
-                        zoomLabel.setText("第 " + (i + 1) + " / "
-                                + pages.size() + " 页 · 双指缩放");
-                    }
-                    break;
-                }
-            }
-        }
         if (!readerUserMoved && (pendingResumePage >= 0 || pendingResumePageId != null)) {
             int target = -1;
             if (pendingResumePageId != null) {
@@ -1404,11 +2039,30 @@ public class MangaActivity extends PageController {
         onPageChanged();
     }
 
+    /** 页表补齐后修正本章标记的真实页码（流式中标记存的是子集下标）。 */
+    private void correctMarkPageIndexes() {
+        if (currentComic == null || pages.isEmpty()) return;
+        final String comicId = currentComic.fileId;
+        final String chapterId = currentChapterId();
+        final List<String> ids = new ArrayList<>();
+        for (YunClient.Entry page : pages) ids.add(page.fileId);
+        ioPool.execute(() -> MangaHighlights.correctPageIndexes(
+                this, comicId, chapterId, ids));
+    }
+
     // ---------------- 阅读器 ----------------
     private void startReader(List<YunClient.Entry> images, String title,
                              boolean resume) {
         screen = Screen.READER;
         pages = images;
+        readerComicId = currentComic == null ? null : currentComic.fileId;
+        readerChapterIndex = chapterIndex;
+        readerChapterId = chapterIndex >= 0
+                && chapterIndex < chapters.size()
+                ? chapters.get(chapterIndex).fileId : readerComicId;
+        readerChapterName = chapterIndex >= 0
+                && chapterIndex < chapters.size()
+                ? chapters.get(chapterIndex).name : "";
         readerUserMoved = false;
         pendingResumePage = -1;
         pendingResumePageId = null;
@@ -1454,6 +2108,36 @@ public class MangaActivity extends PageController {
                         pages.size() - 1);
             }
         }
+        // 精彩画面跳转优先于保存进度：按页 fileId 锚定，
+        // 页表未补齐时走 pendingResume 等补齐再定位
+        if (pendingJump != null && currentComic != null
+                && pendingJump.comicId.equals(currentComic.fileId)
+                && pendingJump.chapterId.equals(chapterId)) {
+            readerFreshOpen = false;
+            int found = -1;
+            for (int i = 0; i < pages.size(); i++) {
+                if (pendingJump.pageFileId.equals(pages.get(i).fileId)) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                currentPage = found;
+                pendingResumePage = -1;
+                pendingResumePageId = null;
+            } else if (pagesIncomplete) {
+                pendingResumePage = Math.max(0, pendingJump.pageIndex);
+                pendingResumePageId = pendingJump.pageFileId;
+                currentPage = Math.min(pendingResumePage,
+                        pages.size() - 1);
+            } else {
+                currentPage = Math.max(0, Math.min(
+                        pendingJump.pageIndex, pages.size() - 1));
+            }
+            pendingJump = null;
+        }
+        if (!pagesIncomplete) correctMarkPageIndexes();
+        stopAllAnimated();
         buildReader(title);
         jumpToPage(currentPage);
     }
@@ -1462,7 +2146,6 @@ public class MangaActivity extends PageController {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         readerRoot = root;
-        zoomOverlay = null;
 
         readerList = new ListView(this);
         readerList.setDivider(null);
@@ -1490,6 +2173,14 @@ public class MangaActivity extends PageController {
                     readerUserMoved = true;
                     pendingResumePage = -1;
                     pendingResumePageId = null;
+                    // 滑动中顶/底栏完全隐藏，不遮内容
+                    readerWasScrolling = true;
+                    hideBars();
+                } else if (state == AbsListView.OnScrollListener
+                        .SCROLL_STATE_IDLE && readerWasScrolling) {
+                    // 松手/惯性滚动停下不呼出：保持隐藏，
+                    // 只有单点屏幕才切换顶/底栏显隐
+                    readerWasScrolling = false;
                 }
             }
             @Override
@@ -1505,6 +2196,11 @@ public class MangaActivity extends PageController {
             }
         });
         PinchZoomLayout pinchZoom = new PinchZoomLayout(this);
+        // 条漫单点切换顶/底栏（双击还原、双指缩放、滑动都不触发，
+        // 由 PinchZoomLayout 的 onSingleTapConfirmed 区分）
+        pinchZoom.setOnSingleTapListener(() -> {
+            if (!pageMode && screen == Screen.READER) toggleBars();
+        });
         pinchZoom.addView(readerList, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1535,7 +2231,22 @@ public class MangaActivity extends PageController {
         titleView.setPadding(dp(10), 0, dp(6), 0);
         topBar.addView(titleView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        markBtn = smallButton("✦ 标记");
+        markBtn.setOnClickListener(v -> toggleMark(currentPage));
+        topBar.addView(markBtn);
+        Button highlightsBtn = smallButton("精彩");
+        highlightsBtn.setOnClickListener(v -> showComicHighlights());
+        LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlLp.leftMargin = dp(8);
+        topBar.addView(highlightsBtn, hlLp);
         Button mode = smallButton(pageMode ? "条漫模式" : "单页模式");
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeLp.leftMargin = dp(8);
+        mode.setLayoutParams(modeLp);
         mode.setOnClickListener(v -> {
             pageMode = !pageMode;
             prefs().edit().putInt("manga_mode", pageMode ? 1 : 0).apply();
@@ -1571,9 +2282,11 @@ public class MangaActivity extends PageController {
             }
             @Override public void onStartTrackingTouch(SeekBar bar) {
                 seekFromUser = true;
+                barsHandler.removeCallbacks(hideBarsRunnable);
             }
             @Override public void onStopTrackingTouch(SeekBar bar) {
                 seekFromUser = false;
+                scheduleHideBars();
                 readerUserMoved = true;
                 pendingResumePage = -1;
                 pendingResumePageId = null;
@@ -1608,14 +2321,164 @@ public class MangaActivity extends PageController {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         barsVisible = true;
+        readerBars.setVisibility(View.VISIBLE);
         setContentView(root);
         applyReaderMode();
         onPageChanged();
+        scheduleHideBars();
     }
 
     private void applyReaderMode() {
         readerList.setVisibility(pageMode ? View.GONE : View.VISIBLE);
         pageImage.setVisibility(pageMode ? View.VISIBLE : View.GONE);
+        refreshAnimatedPlayback();
+    }
+
+    // ---------------- 动图（动态 WebP / APNG / GIF） ----------------
+    /** 该 kind 的动图现在该不该播：条漫只在条漫模式播、单页只在
+     *  单页模式播，避免被盖住的图还在后台耗电。 */
+    private boolean shouldPlayAnimated(int kind) {
+        if (screen != Screen.READER) return false;
+        return kind == ANIM_STRIP ? !pageMode : pageMode;
+    }
+
+    private boolean animatedApplied(ImageView view, String fileId) {
+        AnimBinding binding = animBindings.get(view);
+        return binding != null && binding.drawable != null
+                && fileId.equals(binding.fileId);
+    }
+
+    /**
+     * 静态第一帧显示后调用：本地文件是动图就异步解码动画替换上去。
+     * 只读已下载的缓存文件，不自己下载（避免与 loadPageBitmap 抢
+     * 同一 .tmp）；解码在 pagePool，不堵翻页。API 28 以下直接返回，
+     * 保持静态第一帧。onApplied 在 UI 线程、动画已上屏时回调。
+     */
+    private void bindAnimated(ImageView view, YunClient.Entry page,
+                              int kind, Runnable onApplied) {
+        if (Build.VERSION.SDK_INT < 28) return;
+        AnimBinding binding = animBindings.get(view);
+        if (binding == null) {
+            binding = new AnimBinding();
+            animBindings.put(view, binding);
+        }
+        if (!binding.listenerAdded) {
+            binding.listenerAdded = true;
+            view.addOnAttachStateChangeListener(
+                    new View.OnAttachStateChangeListener() {
+                        @Override
+                        public void onViewAttachedToWindow(View v) {
+                            AnimBinding b = animBindings.get(v);
+                            if (b != null && b.drawable != null
+                                    && shouldPlayAnimated(b.kind)) {
+                                AnimatedImage.start(b.drawable);
+                            }
+                        }
+
+                        @Override
+                        public void onViewDetachedFromWindow(View v) {
+                            // 条漫行滚走/回收、退出阅读器：立刻停，
+                            // 只播屏幕上看得见的
+                            AnimBinding b = animBindings.get(v);
+                            if (b != null && b.drawable != null) {
+                                AnimatedImage.stop(b.drawable);
+                            }
+                        }
+                    });
+        }
+        if (animatedApplied(view, page.fileId)) {
+            binding.kind = kind;
+            if (shouldPlayAnimated(kind)
+                    && view.isAttachedToWindow()) {
+                AnimatedImage.start(binding.drawable);
+            }
+            return;
+        }
+        if (page.fileId.equals(binding.fileId) && binding.decoding) {
+            binding.kind = kind;
+            return;
+        }
+        if (Boolean.FALSE.equals(animatedKnown.get(page.fileId))) {
+            // 切到静态页：停掉上一页动画，别在看不见处继续跑
+            if (binding.drawable != null) {
+                AnimatedImage.stop(binding.drawable);
+                binding.drawable = null;
+            }
+            binding.fileId = page.fileId;
+            binding.kind = kind;
+            binding.generation++;
+            return;
+        }
+        if (binding.drawable != null) {
+            AnimatedImage.stop(binding.drawable);
+            binding.drawable = null;
+        }
+        binding.fileId = page.fileId;
+        binding.kind = kind;
+        final int generation = ++binding.generation;
+        final AnimBinding bound = binding;
+        File local = new File(pageDir(), sha1(page.fileId));
+        if (!local.exists() || local.length() == 0) return;
+        binding.decoding = true;
+        pagePool.execute(() -> {
+            boolean animated = AnimatedSniff.isAnimated(local);
+            animatedKnown.put(page.fileId, animated);
+            if (!animated) {
+                bound.decoding = false;
+                return;
+            }
+            Drawable drawable = AnimatedImage.decode(local, 1080);
+            if (drawable == null) {
+                bound.decoding = false;
+                return;
+            }
+            runOnUiThread(() -> {
+                // 代际/页码对不上说明已翻走或行被复用，丢弃防串图
+                if (bound.generation != generation
+                        || !page.fileId.equals(bound.fileId)
+                        || animBindings.get(view) != bound) {
+                    return;
+                }
+                bound.decoding = false;
+                bound.drawable = drawable;
+                if (drawable.getIntrinsicWidth() > 0) {
+                    aspects.put(page.fileId,
+                            (float) drawable.getIntrinsicHeight()
+                                    / drawable.getIntrinsicWidth());
+                }
+                view.setImageDrawable(drawable);
+                if (shouldPlayAnimated(bound.kind)
+                        && view.isAttachedToWindow()) {
+                    AnimatedImage.start(drawable);
+                }
+                if (onApplied != null) onApplied.run();
+            });
+        });
+    }
+
+    /** 按当前模式统一启停所有已绑动图。 */
+    private void refreshAnimatedPlayback() {
+        if (Build.VERSION.SDK_INT < 28) return;
+        for (Map.Entry<ImageView, AnimBinding> e
+                : animBindings.entrySet()) {
+            AnimBinding binding = e.getValue();
+            if (binding.drawable == null) continue;
+            if (shouldPlayAnimated(binding.kind)
+                    && e.getKey().isAttachedToWindow()) {
+                AnimatedImage.start(binding.drawable);
+            } else {
+                AnimatedImage.stop(binding.drawable);
+            }
+        }
+    }
+
+    private void stopAllAnimated() {
+        if (Build.VERSION.SDK_INT < 28) return;
+        for (AnimBinding binding : animBindings.values()) {
+            if (binding.drawable != null) {
+                AnimatedImage.stop(binding.drawable);
+            }
+        }
     }
 
     private View pageView(int position) {
@@ -1649,34 +2512,57 @@ public class MangaActivity extends PageController {
         loadingText.setGravity(Gravity.CENTER);
         frame.addView(loadingText, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, height));
+        Runnable bindStripAnimated = () -> bindAnimated(image, page,
+                ANIM_STRIP, () -> {
+                    loadingText.setVisibility(View.GONE);
+                    Float ratio = aspects.get(page.fileId);
+                    if (ratio != null) {
+                        int realHeight = (int) (screenWidth * ratio);
+                        if (Math.abs(realHeight
+                                - image.getLayoutParams().height) > 2) {
+                            ViewGroup.LayoutParams ilp =
+                                    image.getLayoutParams();
+                            ilp.height = realHeight;
+                            image.setLayoutParams(ilp);
+                            ViewGroup.LayoutParams llp =
+                                    loadingText.getLayoutParams();
+                            llp.height = realHeight;
+                            loadingText.setLayoutParams(llp);
+                        }
+                    }
+                });
         Bitmap cached = bitmapCache.get(page.fileId);
         if (cached != null) {
             image.setImageBitmap(cached);
             loadingText.setVisibility(View.GONE);
+            bindStripAnimated.run();
         } else {
             loadPageBitmap(page, bitmap -> {
-                if (bitmap != null && screen == Screen.READER
-                        && !pageMode) {
-                    image.setImageBitmap(bitmap);
-                    loadingText.setVisibility(View.GONE);
-                    int realHeight = (int) (screenWidth
-                            * (float) bitmap.getHeight()
-                            / Math.max(1, bitmap.getWidth()));
-                    if (Math.abs(realHeight - height) > 2) {
-                        ViewGroup.LayoutParams ilp =
-                                image.getLayoutParams();
-                        ilp.height = realHeight;
-                        image.setLayoutParams(ilp);
-                        ViewGroup.LayoutParams llp =
-                                loadingText.getLayoutParams();
-                        llp.height = realHeight;
-                        loadingText.setLayoutParams(llp);
+                if (screen == Screen.READER && !pageMode) {
+                    if (bitmap != null
+                            && !animatedApplied(image, page.fileId)) {
+                        image.setImageBitmap(bitmap);
+                        loadingText.setVisibility(View.GONE);
+                        int realHeight = (int) (screenWidth
+                                * (float) bitmap.getHeight()
+                                / Math.max(1, bitmap.getWidth()));
+                        if (Math.abs(realHeight - height) > 2) {
+                            ViewGroup.LayoutParams ilp =
+                                    image.getLayoutParams();
+                            ilp.height = realHeight;
+                            image.setLayoutParams(ilp);
+                            ViewGroup.LayoutParams llp =
+                                    loadingText.getLayoutParams();
+                            llp.height = realHeight;
+                            loadingText.setLayoutParams(llp);
+                        }
                     }
+                    // 文件已落盘（静态解码失败也一样），试动图
+                    bindStripAnimated.run();
                 }
             });
         }
         prefetch(position + 1, 4);
-        frame.setOnClickListener(v -> openZoomOverlay(position));
         return frame;
     }
 
@@ -1684,18 +2570,21 @@ public class MangaActivity extends PageController {
         pageImage.setListener(new ZoomImageView.Listener() {
             @Override
             public void onTap(float xFraction, float yFraction) {
-                if (xFraction < 1f / 3f) {
+                if (yFraction < 0.08f || yFraction > 0.92f) {
+                    // 屏幕顶部/底部边缘点按呼出/隐藏顶底栏
+                    toggleBars();
+                } else if (xFraction < 1f / 3f) {
                     readerUserMoved = true;
                     pendingResumePage = -1;
                     pendingResumePageId = null;
                     jumpToPage(currentPage - 1);
+                    if (barsVisible) scheduleHideBars();
                 } else if (xFraction > 2f / 3f) {
                     readerUserMoved = true;
                     pendingResumePage = -1;
                     pendingResumePageId = null;
                     jumpToPage(currentPage + 1);
-                } else {
-                    toggleBars();
+                    if (barsVisible) scheduleHideBars();
                 }
             }
 
@@ -1705,106 +2594,32 @@ public class MangaActivity extends PageController {
                 pendingResumePage = -1;
                 pendingResumePageId = null;
                 jumpToPage(currentPage + (next ? 1 : -1));
+                if (barsVisible) scheduleHideBars();
             }
         });
     }
 
-    /** 条漫模式点某一页：全屏放大观赏，双指缩放/拖动/双击还原。 */
-    private void openZoomOverlay(int position) {
-        if (readerRoot == null || position < 0
-                || position >= pages.size()) return;
-        readerUserMoved = true;
-        pendingResumePage = -1;
-        pendingResumePageId = null;
-        closeZoomOverlay();
-        zoomOverlay = new FrameLayout(this);
-        zoomOverlay.setBackgroundColor(Color.BLACK);
-        ZoomImageView zoom = new ZoomImageView(this);
-        TextView label = text("", 13, Ui.TEXT, false);
-        zoomLabel = label;
-        label.setBackgroundColor(Color.parseColor("#99000000"));
-        label.setPadding(dp(12), dp(6), dp(12), dp(6));
-        Button close = smallButton("✕ 关闭");
-        close.setOnClickListener(v -> closeZoomOverlay());
-        // 用字段存当前放大页，流式补页时 appendPages 按 fileId 修正下标
-        zoomPageIndex = position;
-        zoomPageId = pages.get(position).fileId;
-        Runnable show = () -> {
-            if (zoomPageIndex < 0 || zoomPageIndex >= pages.size()) return;
-            YunClient.Entry entry = pages.get(zoomPageIndex);
-            zoomPageId = entry.fileId;
-            label.setText("第 " + (zoomPageIndex + 1) + " / " + pages.size()
-                    + " 页 · 双指缩放");
-            Bitmap cached = bitmapCache.get(entry.fileId);
-            if (cached != null) {
-                zoom.setImageBitmap(cached);
-            } else {
-                zoom.setImageBitmap(null);
-                loadPageBitmap(entry, bitmap -> {
-                    if (bitmap != null && zoomOverlay != null
-                            && entry.fileId.equals(zoomPageId)) {
-                        zoom.setImageBitmap(bitmap);
-                    }
-                });
-            }
-            prefetch(zoomPageIndex + 1, 3);
-        };
-        zoom.setListener(new ZoomImageView.Listener() {
-            @Override
-            public void onTap(float xFraction, float yFraction) {
-                if (xFraction < 1f / 3f && zoomPageIndex > 0) {
-                    zoomPageIndex--;
-                    show.run();
-                } else if (xFraction > 2f / 3f
-                        && zoomPageIndex < pages.size() - 1) {
-                    zoomPageIndex++;
-                    show.run();
-                }
-            }
-
-            @Override
-            public void onSwipe(boolean next) {
-                int target = zoomPageIndex + (next ? 1 : -1);
-                if (target >= 0 && target < pages.size()) {
-                    zoomPageIndex = target;
-                    show.run();
-                }
-            }
-        });
-        zoomOverlay.addView(zoom, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-        FrameLayout.LayoutParams labelLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        labelLp.bottomMargin = dp(18);
-        zoomOverlay.addView(label, labelLp);
-        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.END);
-        closeLp.topMargin = dp(14);
-        closeLp.rightMargin = dp(14);
-        zoomOverlay.addView(close, closeLp);
-        readerRoot.addView(zoomOverlay, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-        show.run();
+    private void showBars() {
+        if (readerBars == null) return;
+        barsVisible = true;
+        readerBars.setVisibility(View.VISIBLE);
+        scheduleHideBars();
     }
 
-    private void closeZoomOverlay() {
-        if (zoomOverlay != null && readerRoot != null) {
-            readerRoot.removeView(zoomOverlay);
-        }
-        zoomOverlay = null;
-        zoomPageId = null;
-        zoomLabel = null;
+    private void hideBars() {
+        barsHandler.removeCallbacks(hideBarsRunnable);
+        barsVisible = false;
+        if (readerBars != null) readerBars.setVisibility(View.GONE);
+    }
+
+    private void scheduleHideBars() {
+        barsHandler.removeCallbacks(hideBarsRunnable);
+        barsHandler.postDelayed(hideBarsRunnable, 3000);
     }
 
     private void toggleBars() {
-        barsVisible = !barsVisible;
-        readerBars.setVisibility(barsVisible ? View.VISIBLE : View.GONE);
+        if (barsVisible) hideBars();
+        else showBars();
     }
 
     private void jumpToPage(int page) {
@@ -1830,16 +2645,25 @@ public class MangaActivity extends PageController {
         YunClient.Entry page = pages.get(currentPage);
         Bitmap cached = bitmapCache.get(page.fileId);
         if (cached != null) {
-            pageImage.setImageBitmap(cached);
+            if (!animatedApplied(pageImage, page.fileId)) {
+                pageImage.setImageBitmap(cached);
+            }
+            bindAnimated(pageImage, page, ANIM_SINGLE, null);
         } else {
-            pageImage.setImageBitmap(null);
+            if (!animatedApplied(pageImage, page.fileId)) {
+                pageImage.setImageBitmap(null);
+            }
             final int target = currentPage;
             loadPageBitmap(page, bitmap -> {
-                if (bitmap != null && pageMode && currentPage == target
+                if (pageMode && currentPage == target
                         && screen == Screen.READER
                         && target < pages.size()
                         && pages.get(target).fileId.equals(page.fileId)) {
-                    pageImage.setImageBitmap(bitmap);
+                    if (bitmap != null && !animatedApplied(
+                            pageImage, page.fileId)) {
+                        pageImage.setImageBitmap(bitmap);
+                    }
+                    bindAnimated(pageImage, page, ANIM_SINGLE, null);
                 }
             });
         }
@@ -1854,6 +2678,7 @@ public class MangaActivity extends PageController {
             pageSeek.setMax(Math.max(0, pages.size() - 1));
             if (!seekFromUser) pageSeek.setProgress(currentPage);
         }
+        refreshMarkButtons();
         saveProgressNow();
     }
 
@@ -1864,16 +2689,19 @@ public class MangaActivity extends PageController {
                 && !readerUserMoved) {
             return;
         }
-        if (currentComic == null || pages.isEmpty()
+        // 按屏上实际显示的漫画/章节存：新章加载中 chapterIndex
+        // 已切走，旧页进度不能串写到新章
+        String comicId = readerComicId != null ? readerComicId
+                : currentComic == null ? null : currentComic.fileId;
+        if (comicId == null || pages.isEmpty()
                 || currentPage < 0 || currentPage >= pages.size()) {
             return;
         }
-        String chapterId = chapterIndex >= 0
-                && chapterIndex < chapters.size()
-                ? chapters.get(chapterIndex).fileId : currentComic.fileId;
+        String chapterId = readerChapterId != null
+                ? readerChapterId : comicId;
         int total = pages.size();
         if (pagesIncomplete) {
-            String[] old = savedProgress(currentComic.fileId);
+            String[] old = savedProgress(comicId);
             if (old != null && chapterId.equals(old[0])) {
                 total = Math.max(total, parseInt(old[2]));
             }
@@ -1882,15 +2710,223 @@ public class MangaActivity extends PageController {
                 + "|" + System.currentTimeMillis()
                 + "|" + pages.get(currentPage).fileId;
         android.content.SharedPreferences.Editor editor = prefs().edit()
-                .putString(progressKey(currentComic.fileId), value);
+                .putString(progressKey(comicId), value);
         // 每章单独存一份，章节卡片才能分别显示该章百分比
-        if (!chapterId.equals(currentComic.fileId)) {
+        if (!chapterId.equals(comicId)) {
             editor.putString(progressKey(chapterId), value);
         }
         editor.apply();
     }
 
+    /**
+     * 只更新最近阅读时间戳，进度记录其余字段（章节/页码/
+     * 总页/页锚点）原样保留，绝不覆盖阅读进度页码。
+     * 整部与当前章两份记录都刷（最近排序取两者最新）。
+     */
+    private void touchRecentTimestamp() {
+        String comicId = readerComicId != null ? readerComicId
+                : currentComic == null ? null : currentComic.fileId;
+        if (comicId == null) return;
+        String chapterId = readerChapterId != null
+                ? readerChapterId : comicId;
+        long now = System.currentTimeMillis();
+        android.content.SharedPreferences.Editor editor =
+                prefs().edit();
+        boolean changed = false;
+        for (String id : new String[]{comicId, chapterId}) {
+            String[] saved = savedProgress(id);
+            if (saved == null || saved.length < 4) continue;
+            saved[3] = String.valueOf(now);
+            editor.putString(progressKey(id),
+                    String.join("|", saved));
+            changed = true;
+        }
+        if (changed) editor.apply();
+    }
+
+    // ---------------- 精彩画面 ----------------
+    /** 屏上阅读器实际显示的章节 id（加载新章期间仍是旧章）。 */
+    private String currentChapterId() {
+        if (readerChapterId != null) return readerChapterId;
+        return chapterIndex >= 0 && chapterIndex < chapters.size()
+                ? chapters.get(chapterIndex).fileId
+                : currentComic.fileId;
+    }
+
+    private int chapterIndexOf(String chapterId) {
+        for (int i = 0; i < chapters.size(); i++) {
+            if (chapters.get(i).fileId.equals(chapterId)) return i;
+        }
+        return -1;
+    }
+
+    private void refreshMarkButtons() {
+        String comicId = readerComicId != null ? readerComicId
+                : currentComic == null ? null : currentComic.fileId;
+        if (comicId == null || pages.isEmpty()) return;
+        if (markBtn != null && currentPage >= 0
+                && currentPage < pages.size()) {
+            boolean marked = MangaHighlights.isMarked(this,
+                    comicId, currentChapterId(),
+                    pages.get(currentPage).fileId);
+            markBtn.setText(marked ? "✦ 已标记" : "✦ 标记");
+            markBtn.setTextColor(marked ? Ui.ACCENT : Ui.TEXT);
+        }
+    }
+
+    /** 标记/取消标记某一页（条漫当前页、单页共用）。 */
+    private void toggleMark(int pageIndex) {
+        // 按屏上旧章身份标记：新章加载中点标记不能串到新章
+        String comicId = readerComicId != null ? readerComicId
+                : currentComic == null ? null : currentComic.fileId;
+        if (comicId == null || pageIndex < 0
+                || pageIndex >= pages.size()) return;
+        YunClient.Entry page = pages.get(pageIndex);
+        String chapterId = currentChapterId();
+        String markId = MangaHighlights.makeId(comicId,
+                chapterId, page.fileId);
+        if (markBusy.contains(markId)) return;
+        if (MangaHighlights.isMarked(this, comicId,
+                chapterId, page.fileId)) {
+            MangaHighlights.Item item = new MangaHighlights.Item();
+            item.id = MangaHighlights.makeId(comicId,
+                    chapterId, page.fileId);
+            MangaHighlights.delete(this, item);
+            toast("已取消标记");
+            refreshMarkButtons();
+            return;
+        }
+        MangaHighlights.Item item = new MangaHighlights.Item();
+        item.comicId = comicId;
+        item.comicName = comicId.equals(
+                currentComic == null ? null : currentComic.fileId)
+                ? currentComic.name : "";
+        item.chapterId = chapterId;
+        item.chapterName = readerChapterName;
+        item.chapterIndex = readerChapterIndex;
+        item.pageFileId = page.fileId;
+        item.pageName = page.name;
+        item.pageIndex = pageIndex;
+        Bitmap cached = bitmapCache.get(page.fileId);
+        markBusy.add(markId);
+        ioPool.execute(() -> {
+            try {
+                Bitmap thumb = cached;
+                if (thumb == null) {
+                    File local = new File(pageDir(), sha1(page.fileId));
+                    if (local.exists() && local.length() > 0) {
+                        thumb = decodeSampled(local, 720);
+                    }
+                }
+                MangaHighlights.add(this, item, thumb);
+                runOnUiThread(() -> {
+                    markBusy.remove(markId);
+                    toast("已标记精彩画面 · 第 " + (pageIndex + 1) + " 页");
+                    refreshMarkButtons();
+                });
+                if (thumb == null) {
+                    // 图还没下载到：先存标记，图到了再补缩略图；
+                    // 补图前若已被取消标记就不再写回
+                    loadPageBitmap(page, bitmap -> {
+                        if (bitmap != null && MangaHighlights.isMarked(
+                                this, item.comicId, item.chapterId,
+                                item.pageFileId)) {
+                            ioPool.execute(() -> {
+                                try {
+                                    MangaHighlights.add(this, item, bitmap);
+                                } catch (Exception ignored) { }
+                            });
+                        }
+                    });
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    markBusy.remove(markId);
+                    toast("标记失败：" + e.getMessage());
+                });
+            }
+        });
+    }
+
+    private void showComicHighlights() {
+        if (currentComic == null) return;
+        // 关闭后刷新标记按钮：列表里删了当前页标记时，
+        // 顶栏不能还显示「已标记」
+        MangaHighlights.showList(this, "精彩画面 · " + currentComic.name,
+                MangaHighlights.listFor(this, currentComic.fileId),
+                false, this::jumpToHighlight, this::refreshMarkButtons);
+    }
+
+    /** 总览点一条：跨漫画/跨章节跳到标记页。 */
+    private void jumpToHighlight(MangaHighlights.Item item) {
+        if (currentComic != null
+                && item.comicId.equals(currentComic.fileId)
+                && item.comicId.equals(readerComicId)
+                && screen == Screen.READER) {
+            if (item.chapterId.equals(currentChapterId())) {
+                int target = Math.max(0, Math.min(item.pageIndex,
+                        pages.size() - 1));
+                boolean found = false;
+                for (int i = 0; i < pages.size(); i++) {
+                    if (item.pageFileId.equals(pages.get(i).fileId)) {
+                        target = i;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && pagesIncomplete) {
+                    // 标记页还没补进页表：先停在近处，补齐后按
+                    // fileId 精确跳过去（与跨章路径一致），
+                    // 不能落在子集末尾就不管了
+                    readerUserMoved = false;
+                    pendingResumePage = Math.max(0, item.pageIndex);
+                    pendingResumePageId = item.pageFileId;
+                } else {
+                    readerUserMoved = true;
+                    pendingResumePage = -1;
+                    pendingResumePageId = null;
+                }
+                jumpToPage(target);
+                return;
+            }
+            int idx = chapterIndexOf(item.chapterId);
+            if (idx >= 0) {
+                pendingJump = item;
+                openChapterForJump(idx, true);
+                return;
+            }
+        }
+        YunClient.Entry comic = null;
+        for (YunClient.Entry c : comics) {
+            if (c.fileId.equals(item.comicId)) { comic = c; break; }
+        }
+        if (comic == null) {
+            toast(comics.isEmpty()
+                    ? "漫画列表还没加载完，稍等再点"
+                    : "找不到这部漫画了（可能换了文件夹或已删除）");
+            return;
+        }
+        pendingJump = item;
+        List<YunClient.Entry> group = mergedGroups.get(comic.fileId);
+        if (group != null) {
+            currentComic = comic;
+            chapters = group;
+            cameFromChapters = true;
+            int idx = chapterIndexOf(item.chapterId);
+            if (idx >= 0) {
+                openChapterForJump(idx, true);
+            } else {
+                pendingJump = null;
+                showChapters();
+                toast("标记的章节找不到了，先打开章节列表");
+            }
+        } else {
+            openComic(comic);
+        }
+    }
+
     private void backFromReader() {
+        stopAllAnimated();
         if (!pageMode && readerList != null && !pages.isEmpty()) {
             int first = readerList.getFirstVisiblePosition();
             if (first >= 0 && first < pages.size()) {
@@ -1900,7 +2936,17 @@ public class MangaActivity extends PageController {
                 pendingResumePageId = null;
             }
         }
+        boolean resumePending = (pendingResumePage > 0
+                || pendingResumePageId != null) && !readerUserMoved;
         saveProgressNow();
+        if (resumePending) {
+            // 单页模式打开没翻页就返回：页表未补齐时
+            // saveProgressNow 被待恢复拦住（怕子集下标覆盖
+            // 真实页码），但已经看过了，最近阅读时间要更新
+            // （条漫返回时强制存进度、时间戳会更新，两边一致）
+            touchRecentTimestamp();
+        }
+        pendingJump = null;
         if (cameFromChapters && !chapters.isEmpty()) {
             showChapters();
         } else {
@@ -1911,11 +2957,7 @@ public class MangaActivity extends PageController {
     public void onBackPressed() {
         switch (screen) {
             case READER:
-                if (zoomOverlay != null) {
-                    closeZoomOverlay();
-                } else {
-                    backFromReader();
-                }
+                backFromReader();
                 break;
             case CHAPTERS:
                 showLibrary();
@@ -2117,24 +3159,147 @@ public class MangaActivity extends PageController {
         return dir;
     }
 
+
+    /** 缓存管理：按每部漫画占用从大到小，可单删；进度保留。 */
     private void confirmClearCache() {
-        long bytes = dirSize(pageDir()) + dirSize(coverDir());
-        new AlertDialog.Builder(this)
-                .setTitle("清理漫画缓存")
-                .setMessage("已缓存图片约 " + formatSize(bytes)
-                        + "。清掉后下次看会重新下载，阅读进度保留。")
-                .setPositiveButton("清理", (d, w) -> ioPool.execute(() -> {
-                    deleteChildren(pageDir());
-                    deleteChildren(coverDir());
-                    bitmapCache.clear();
-                    coverFailedAt.clear();
-                    runOnUiThread(() -> {
-                        toast("漫画缓存已清理");
-                        loadLibrary();
-                    });
-                }))
-                .setNegativeButton("取消", null)
-                .show();
+        ioPool.execute(() -> {
+            // 页文件 sha1(pageFileId) -> 所属漫画（经页表归属）
+            java.util.Map<String, YunClient.Entry> ownerByPageFile =
+                    new java.util.HashMap<>();
+            java.util.Map<String, List<File>> filesByComic =
+                    new java.util.HashMap<>();
+            java.util.Map<String, String> nameByComic =
+                    new java.util.HashMap<>();
+            for (YunClient.Entry comic : comics) {
+                List<YunClient.Entry> group =
+                        mergedGroups.get(comic.fileId);
+                List<YunClient.Entry> folders = group != null
+                        ? group : java.util.Collections
+                                .singletonList(comic);
+                for (YunClient.Entry folder : folders) {
+                    for (YunClient.Entry page
+                            : loadPageTable(folder.fileId)) {
+                        ownerByPageFile.put(sha1(page.fileId), comic);
+                    }
+                }
+                nameByComic.put(comic.fileId, comic.name);
+            }
+            List<File> unattributed = new ArrayList<>();
+            long unattributedBytes = 0;
+            File[] pageFiles = pageDir().listFiles();
+            if (pageFiles != null) for (File f : pageFiles) {
+                YunClient.Entry owner = ownerByPageFile.get(f.getName());
+                if (owner == null) {
+                    unattributed.add(f);
+                    unattributedBytes += f.length();
+                } else {
+                    filesByComic.computeIfAbsent(owner.fileId,
+                            k -> new ArrayList<>()).add(f);
+                }
+            }
+            // 封面归属
+            for (YunClient.Entry comic : comics) {
+                File cover = new File(coverDir(),
+                        sha1(comic.fileId) + ".jpg");
+                if (cover.isFile()) {
+                    filesByComic.computeIfAbsent(comic.fileId,
+                            k -> new ArrayList<>()).add(cover);
+                }
+                List<YunClient.Entry> group =
+                        mergedGroups.get(comic.fileId);
+                if (group != null) for (YunClient.Entry ch : group) {
+                    File cc = new File(coverDir(),
+                            sha1(ch.fileId) + ".jpg");
+                    if (cc.isFile()) {
+                        filesByComic.computeIfAbsent(comic.fileId,
+                                k -> new ArrayList<>()).add(cc);
+                    }
+                }
+            }
+            List<MangaCacheRow> rows = new ArrayList<>();
+            for (java.util.Map.Entry<String, List<File>> e
+                    : filesByComic.entrySet()) {
+                MangaCacheRow r = new MangaCacheRow();
+                r.id = e.getKey();
+                r.label = nameByComic.getOrDefault(e.getKey(), "漫画");
+                r.files = e.getValue();
+                for (File f : r.files) r.bytes += f.length();
+                if (r.bytes > 0) rows.add(r);
+            }
+            if (unattributedBytes > 0) {
+                MangaCacheRow r = new MangaCacheRow();
+                r.id = "";
+                r.label = "其他（未归属到书架漫画）";
+                r.files = unattributed;
+                r.bytes = unattributedBytes;
+                rows.add(r);
+            }
+            rows.sort((a, b) -> Long.compare(b.bytes, a.bytes));
+            long total = 0;
+            for (MangaCacheRow r : rows) total += r.bytes;
+            final long totalBytes = total;
+            runOnUiThread(() -> {
+                if (rows.isEmpty()) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("漫画缓存")
+                            .setMessage("还没有缓存。")
+                            .setPositiveButton("知道了", null).show();
+                    return;
+                }
+                String[] items = new String[rows.size() + 1];
+                for (int i = 0; i < rows.size(); i++) {
+                    items[i] = rows.get(i).label + "\n"
+                            + formatSize(rows.get(i).bytes);
+                }
+                items[rows.size()] = "🗑 清除全部缓存";
+                Ui.listDialog(this, "漫画缓存（共 "
+                        + formatSize(totalBytes)
+                        + "，阅读进度保留）", items, -1, which -> {
+                    if (which == rows.size()) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("清除全部漫画缓存")
+                                .setMessage("共 "
+                                        + formatSize(totalBytes)
+                                        + "，清掉后下次看重新下载，"
+                                        + "阅读进度保留。")
+                                .setPositiveButton("全部清除",
+                                        (d2, w2) -> ioPool.execute(() -> {
+                                            deleteChildren(pageDir());
+                                            deleteChildren(coverDir());
+                                            bitmapCache.clear();
+                                            coverFailedAt.clear();
+                                            runOnUiThread(() -> {
+                                                toast("漫画缓存已清理");
+                                                loadLibrary();
+                                            });
+                                        }))
+                                .setNegativeButton("取消", null)
+                                .show();
+                        return;
+                    }
+                    MangaCacheRow row = rows.get(which);
+                    new AlertDialog.Builder(this)
+                            .setTitle("清除缓存")
+                            .setMessage("清除《" + row.label + "》的缓存（"
+                                    + formatSize(row.bytes)
+                                    + "）？阅读进度保留。")
+                            .setPositiveButton("清除", (d2, w2) ->
+                                    ioPool.execute(() -> {
+                                        for (File f : row.files) {
+                                            f.delete();
+                                        }
+                                        bitmapCache.clear();
+                                        coverFailedAt.clear();
+                                        runOnUiThread(() -> {
+                                            toast("已清除该漫画缓存");
+                                            confirmClearCache();
+                                        });
+                                    }))
+                            .setNegativeButton("取消", null)
+                            .show();
+                }, null);
+            });
+        });
     }
 
     private long dirSize(File dir) {
@@ -2237,6 +3402,18 @@ public class MangaActivity extends PageController {
         return parts.length >= 4 ? parts : null;
     }
 
+    /** 最近阅读时间：合并漫画取整部与各章进度里最新的。 */
+    private long recentTime(YunClient.Entry comic) {
+        long t = progressTime(comic.fileId);
+        List<YunClient.Entry> group = mergedGroups.get(comic.fileId);
+        if (group != null) {
+            for (YunClient.Entry member : group) {
+                t = Math.max(t, progressTime(member.fileId));
+            }
+        }
+        return t;
+    }
+
     private long progressTime(String comicId) {
         String[] saved = savedProgress(comicId);
         if (saved == null) return 0;
@@ -2322,5 +3499,8 @@ public class MangaActivity extends PageController {
         } catch (Exception e) {
             return String.valueOf(value.hashCode());
         }
+    }
+    private static class MangaCacheRow {
+        String id; String label; long bytes; List<File> files;
     }
 }

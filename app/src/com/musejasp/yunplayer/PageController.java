@@ -49,6 +49,10 @@ public abstract class PageController extends ContextWrapper {
     public void onHostPause() {
     }
 
+    /** 横竖屏切换（宿主不重建）：页内按新宽度重排的入口。 */
+    public void onHostConfigurationChanged() {
+    }
+
     protected final void setContentView(View view) {
         if (view.getParent() instanceof ViewGroup) {
             ((ViewGroup) view.getParent()).removeView(view);

@@ -159,16 +159,34 @@ public class LiveSubtitle {
                         continue;
                     }
                     actionRequested = false;
-                    AutoSubtitle.ensureModel(ctx, new AudioExport.Progress() {
-                        @Override public void onProgress(int p, String m) {
-                            status("边看边译：" + m);
-                        }
-                        @Override public boolean isCancelled() { return stopped; }
-                    });
+                    try {
+                        AutoSubtitle.ensureModel(ctx,
+                                new AudioExport.Progress() {
+                                    @Override public void onProgress(
+                                            int p, String m) {
+                                        status("边看边译：" + m);
+                                    }
+                                    @Override public boolean isCancelled() {
+                                        return stopped;
+                                    }
+                                });
+                    } catch (Exception e) {
+                        // 下载失败别让线程退出：退出后状态条的「重试」
+                        // 点了没人响应，只能退出视频重进。用户已确认
+                        // 过下载，重试直接再下，不用再点一次提示。
+                        waitRetry(e);
+                        if (!stopped) actionRequested = true;
+                        continue;
+                    }
                 }
                 if (session == null) {
                     status("边看边译：加载识别模型…");
-                    session = new AutoSubtitle.Session(ctx);
+                    try {
+                        session = new AutoSubtitle.Session(ctx);
+                    } catch (Exception e) {
+                        waitRetry(e);
+                        continue;
+                    }
                 }
                 long chunkStart = frontier >= 0 ? frontier
                         : Math.max(0, pos - 2000);
@@ -212,14 +230,7 @@ public class LiveSubtitle {
                     }
                     // 失败不弹窗不刷屏：状态条提示，点开看全文/复制，
                     // 点「重试」或拖动到新位置后自动再试
-                    int errGen = generation;
-                    listener.onStatus("边看边译失败，点此查看",
-                            String.valueOf(e.getMessage()), true);
-                    while (!stopped && !actionRequested
-                            && generation == errGen) {
-                        sleep(1000);
-                    }
-                    actionRequested = false;
+                    waitRetry(e);
                 } finally {
                     inflightStart = -1;
                     inflightEnd = -1;
@@ -234,6 +245,19 @@ public class LiveSubtitle {
             if (session != null) session.close();
             RUNNING.remove(video.fileId);
         }
+    }
+
+    /** 失败后挂状态条等用户点重试或拖动到新位置；已停止返回 false。 */
+    private boolean waitRetry(Exception e) {
+        if (stopped) return false;
+        int errGen = generation;
+        listener.onStatus("边看边译失败，点此查看",
+                String.valueOf(e.getMessage()), true);
+        while (!stopped && !actionRequested && generation == errGen) {
+            sleep(1000);
+        }
+        actionRequested = false;
+        return !stopped;
     }
 
     private void sleep(long ms) {

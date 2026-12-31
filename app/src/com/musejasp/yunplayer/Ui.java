@@ -76,7 +76,10 @@ public class Ui {
             });
         }
         dialog.show();
-        if (highlightIndex > 2) list.setSelection(highlightIndex - 2);
+        if (highlightIndex > 2) {
+            // 等弹窗布局完成再滚动，保证长列表里当前选中项可见
+            list.post(() -> list.setSelection(highlightIndex - 2));
+        }
         return dialog;
     }
 

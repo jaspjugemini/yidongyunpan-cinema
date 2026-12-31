@@ -120,7 +120,7 @@ public class Posters {
     /**
      * 封面生成主入口：优先用播放同款的随机读取数据源（CacheDataSource）
      * 喂截帧器——播放跳转已实测这条路能按偏移拉数据；截帧器自己直连
-     * CDN 时大量失败（大量）。数据源方式失败再退回直连/代理。
+     * CDN 时大量失败（492/527）。数据源方式失败再退回直连/代理。
      */
     public static long generateWithClient(Context ctx, YunClient client,
                                           YunClient.Video video) throws Exception {

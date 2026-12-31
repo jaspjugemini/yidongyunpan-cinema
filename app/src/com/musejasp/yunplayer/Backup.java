@@ -27,7 +27,7 @@ import java.util.zip.ZipOutputStream;
  *
  * 只带可恢复的个人数据：打星、播放进度、近期浏览、选定文件夹、媒体库缓存、
  * 字幕设置、已导入/生成的字幕与识别缓存、封面图与手动封面标记、
- * 视频精彩帧索引与缩略图。
+ * 视频精彩帧、漫画精彩画面索引与缩略图。
  * 明确不带：移动云盘授权、百炼 API 密钥（换机后重新登录/填写）、
  * 播放缓存（体积大、可重新拉取）、识别模型（可重新下载）。
  *
@@ -37,7 +37,7 @@ import java.util.zip.ZipOutputStream;
  */
 public class Backup {
     static final String FORMAT = "yun139-player-backup";
-    static final int VERSION = 2; // v2 增加精彩帧，导入兼容 v1
+    static final int VERSION = 3; // v2 增加精彩帧，v3 增加漫画精彩画面，导入兼容 v1/v2
 
     private static final long MAX_TOTAL_BYTES = 600L * 1024 * 1024;
     private static final long MAX_FILE_BYTES = 32L * 1024 * 1024;
@@ -56,6 +56,7 @@ public class Backup {
         public int posters;
         public int mangaProgress;
         public int highlights;
+        public int mangaHighlights;
         public long bytes;
 
         public String describe() {
@@ -65,7 +66,10 @@ public class Backup {
                     + (mangaProgress > 0
                             ? "、漫画进度 " + mangaProgress + " 部" : "")
                     + (highlights > 0
-                            ? "、精彩帧 " + highlights + " 个" : "");
+                            ? "、精彩帧 " + highlights + " 个" : "")
+                    + (mangaHighlights > 0
+                            ? "、漫画精彩画面 " + mangaHighlights + " 个"
+                            : "");
         }
     }
 
@@ -80,6 +84,9 @@ public class Backup {
         List<File> highlightFiles = listFiles(
                 new File(ctx.getFilesDir(), "highlights"), ".jpg");
         summary.highlights = highlightFiles.size();
+        List<File> mangaHighlightFiles = listFiles(
+                new File(ctx.getFilesDir(), "manga-highlights"), ".jpg");
+        summary.mangaHighlights = mangaHighlightFiles.size();
         for (File f : subtitleFiles) {
             if (f.getName().endsWith(".cues.json")) summary.cueCaches++;
             else if (!f.getName().endsWith(".coverage.json")) summary.subtitles++;
@@ -97,6 +104,7 @@ public class Backup {
         manifest.put("cueCaches", summary.cueCaches);
         manifest.put("posters", summary.posters);
         manifest.put("highlights", summary.highlights);
+        manifest.put("mangaHighlights", summary.mangaHighlights);
 
         CountingOutputStream counting = new CountingOutputStream(rawOut);
         try (ZipOutputStream zip = new ZipOutputStream(counting)) {
@@ -112,6 +120,9 @@ public class Backup {
             }
             for (File f : highlightFiles) {
                 writeFileEntry(zip, "highlights/" + f.getName(), f);
+            }
+            for (File f : mangaHighlightFiles) {
+                writeFileEntry(zip, "manga-highlights/" + f.getName(), f);
             }
             zip.finish();
         }
@@ -142,7 +153,15 @@ public class Backup {
                     && value instanceof String) {
                 out.put(key, value);
                 summary.mangaProgress++;
-            } else if (key.equals("highlights_index")
+            } else if ((key.startsWith("audio_last_")
+                    || key.startsWith("audio_pos_")
+                    || key.startsWith("audio_done_")
+                    || key.startsWith("cloud_audio_manual_"))
+                    && value instanceof String) {
+                // 听书进度进备份，导入的音频文件本身不进（体积大）
+                out.put(key, value);
+            } else if ((key.equals("highlights_index")
+                    || key.equals("manga_highlights_index"))
                     && value instanceof String) {
                 out.put(key, value);
             } else if (key.startsWith("novel_cover_off_")
@@ -173,12 +192,19 @@ public class Backup {
                 || key.equals("player_brightness")
                 || key.equals("manga_root_id")
                 || key.equals("manga_root_name")
+                || key.equals("manga_roots_json")
                 || key.equals("manga_mode")
+                || key.equals("manga_sort_recent")
                 || key.equals("novel_root_id")
                 || key.equals("novel_root_name")
                 || key.equals("novel_font_size")
                 || key.equals("novel_theme")
-                || key.equals("novel_cover_seed");
+                || key.equals("novel_cover_seed")
+                || key.equals("cloud_audio_root_id")
+                || key.equals("cloud_audio_root_path")
+                || key.equals("novel_cover_root_id")
+                || key.equals("novel_cover_root_path")
+                || key.equals("novel_sort_mode");
     }
 
     // ---------------- 恢复 ----------------
@@ -193,6 +219,7 @@ public class Backup {
             List<File> stagedSubtitles = new ArrayList<>();
             List<File> stagedPosters = new ArrayList<>();
             List<File> stagedHighlights = new ArrayList<>();
+            List<File> stagedMangaHighlights = new ArrayList<>();
             long total = 0;
             int entries = 0;
             Set<String> seen = new HashSet<>();
@@ -218,6 +245,7 @@ public class Backup {
                             && !name.endsWith(".coverage.json");
                     long cap = isJson ? MAX_JSON_BYTES
                             : name.startsWith("highlights/")
+                                    || name.startsWith("manga-highlights/")
                                     ? MAX_HIGHLIGHT_BYTES : MAX_FILE_BYTES;
                     ByteArrayOutputStream memory = isJson
                             ? new ByteArrayOutputStream() : null;
@@ -259,6 +287,8 @@ public class Backup {
                         stagedPosters.add(target);
                     } else if (name.startsWith("highlights/")) {
                         stagedHighlights.add(target);
+                    } else if (name.startsWith("manga-highlights/")) {
+                        stagedMangaHighlights.add(target);
                     }
                     zip.closeEntry();
                 }
@@ -291,6 +321,16 @@ public class Backup {
                 }
             }
             summary.highlights = stagedHighlights.size();
+            if (stagedMangaHighlights.size() > MAX_HIGHLIGHTS) {
+                throw new Exception("备份包漫画精彩画面过多，已拒绝恢复");
+            }
+            for (File f : stagedMangaHighlights) {
+                if (!isJpegFile(f)) {
+                    throw new Exception("备份包漫画精彩画面缩略图不合法："
+                            + f.getName());
+                }
+            }
+            summary.mangaHighlights = stagedMangaHighlights.size();
             summary.bytes = total;
 
             // 文件落位（同名覆盖），最后才提交 prefs
@@ -298,6 +338,8 @@ public class Backup {
             moveInto(stagedPosters, new File(ctx.getFilesDir(), "posters"));
             moveInto(stagedHighlights,
                     new File(ctx.getFilesDir(), "highlights"));
+            moveInto(stagedMangaHighlights,
+                    new File(ctx.getFilesDir(), "manga-highlights"));
             if (!editor.commit()) throw new Exception("恢复设置时写入失败");
             return summary;
         } finally {
@@ -310,6 +352,11 @@ public class Backup {
                                    Summary summary) throws Exception {
         JSONArray names = json.names();
         if (names == null) return;
+        // 旧版备份只有 manga_root_id/name、没有 manga_roots_json：
+        // 必须清掉现存多选，否则旧单选会被现存多选盖住不生效
+        if (json.has("manga_root_id") && !json.has("manga_roots_json")) {
+            editor.remove("manga_roots_json");
+        }
         for (int i = 0; i < names.length(); i++) {
             String key = names.getString(i);
             if (key.startsWith("star_")) {
@@ -365,6 +412,104 @@ public class Backup {
                                     && ((Number) size).longValue() < -1)) {
                         throw badValue(key);
                     }
+                }
+                editor.putString(key, v);
+            } else if (key.equals("manga_highlights_index")) {
+                String v = json.optString(key, null);
+                if (v == null || v.length() > 2000000) throw badValue(key);
+                JSONArray arr;
+                try {
+                    arr = new JSONArray(v);
+                } catch (Exception e) {
+                    throw badValue(key);
+                }
+                if (arr.length() > MAX_HIGHLIGHTS) throw badValue(key);
+                for (int j = 0; j < arr.length(); j++) {
+                    JSONObject o = arr.optJSONObject(j);
+                    if (o == null) throw badValue(key);
+                    if (!isSha1Name(o.optString("id", ""), "")) {
+                        throw badValue(key);
+                    }
+                    for (String field : new String[]{"comicId",
+                            "comicName", "chapterId", "chapterName",
+                            "pageFileId", "pageName"}) {
+                        String fv = o.optString(field, "");
+                        if (fv.length() > 512 || hasControlChar(fv)) {
+                            throw badValue(key);
+                        }
+                    }
+                    if (o.optString("comicId", "").isEmpty()
+                            || o.optString("pageFileId", "").isEmpty()) {
+                        throw badValue(key);
+                    }
+                    Object chapterIndex = o.opt("chapterIndex");
+                    Object pageIndex = o.opt("pageIndex");
+                    Object created = o.opt("createdAt");
+                    if (!(chapterIndex instanceof Number)
+                            || !(pageIndex instanceof Number)
+                            || !(created instanceof Number)
+                            || ((Number) chapterIndex).longValue() < -1
+                            || ((Number) chapterIndex).longValue() > 100000
+                            || ((Number) pageIndex).longValue() < 0
+                            || ((Number) pageIndex).longValue() > 1000000
+                            || ((Number) created).longValue() <= 0) {
+                        throw badValue(key);
+                    }
+                }
+                editor.putString(key, v);
+            } else if (key.startsWith("audio_last_")
+                    || key.startsWith("audio_pos_")
+                    || key.startsWith("audio_done_")) {
+                String prefix = key.startsWith("audio_last_")
+                        ? "audio_last_"
+                        : key.startsWith("audio_pos_")
+                                ? "audio_pos_" : "audio_done_";
+                if (!isSha1Name(key.substring(prefix.length()), "")) {
+                    throw badValue(key);
+                }
+                String v = json.optString(key, null);
+                if (v == null || v.length() > 500000) {
+                    throw badValue(key);
+                }
+                if (prefix.equals("audio_last_")) {
+                    if (v.isEmpty() || v.length() > 512
+                            || v.contains("\n") || v.contains("|")
+                            || hasControlChar(v)) {
+                        throw badValue(key);
+                    }
+                } else if (!v.isEmpty()) {
+                    for (String line : v.split("\n")) {
+                        if (prefix.equals("audio_pos_")) {
+                            String[] parts = line.split("\\|", 3);
+                            if (parts.length != 3 || parts[0].isEmpty()
+                                    || parts[0].length() > 512) {
+                                throw badValue(key);
+                            }
+                            try {
+                                if (Long.parseLong(parts[1]) < 0
+                                        || Long.parseLong(parts[2]) < 0) {
+                                    throw badValue(key);
+                                }
+                            } catch (NumberFormatException e) {
+                                throw badValue(key);
+                            }
+                        } else if (line.isEmpty() || line.length() > 512
+                                || hasControlChar(line)) {
+                            throw badValue(key);
+                        }
+                    }
+                }
+                editor.putString(key, v);
+            } else if (key.startsWith("cloud_audio_manual_")) {
+                String rest = key.substring(
+                        "cloud_audio_manual_".length());
+                String bookKey = rest.startsWith("path_")
+                        ? rest.substring(5) : rest;
+                if (!isSha1Name(bookKey, "")) throw badValue(key);
+                String v = json.optString(key, null);
+                if (v == null || v.isEmpty() || v.length() > 512
+                        || hasControlChar(v)) {
+                    throw badValue(key);
                 }
                 editor.putString(key, v);
             } else if (key.equals("manual_posters")) {
@@ -439,7 +584,14 @@ public class Backup {
                 String v = json.optString(key, null);
                 if (v == null) throw badValue(key);
                 String[] parts = v.split("\\|");
-                if (parts.length != 4 || parts[0].isEmpty()) throw badValue(key);
+                // 漫画进度是 5 段（多一段当前页 fileId 锚点），小说 4 段
+                if ((parts.length != 4 && parts.length != 5)
+                        || parts[0].isEmpty()
+                        || (parts.length == 5
+                                && (parts[4].length() > 512
+                                        || hasControlChar(parts[4])))) {
+                    throw badValue(key);
+                }
                 try {
                     // 漫画进度 parts[1] 是页码整数，小说进度是滚动比例小数
                     double second = Double.parseDouble(parts[1]);
@@ -453,10 +605,53 @@ public class Backup {
                 }
                 editor.putString(key, v);
                 summary.mangaProgress++;
+            } else if (key.equals("manga_roots_json")) {
+                String v = json.optString(key, null);
+                if (v == null || v.length() > 20000) throw badValue(key);
+                try {
+                    JSONArray arr = new JSONArray(v);
+                    if (arr.length() > 50) throw badValue(key);
+                    for (int ri = 0; ri < arr.length(); ri++) {
+                        JSONObject o = arr.getJSONObject(ri);
+                        String id = o.optString("id", null);
+                        String path = o.optString("path", null);
+                        if (id == null || id.isEmpty() || id.length() > 512
+                                || path == null || path.length() > 512
+                                || hasControlChar(id)
+                                || hasControlChar(path)) {
+                            throw badValue(key);
+                        }
+                    }
+                } catch (org.json.JSONException e) {
+                    throw badValue(key);
+                }
+                editor.putString(key, v);
+                // 备份只有多选、没有旧单选键时，用第一项回填旧键，
+                // 免得残留的旧单选与多选不一致；多选为空则清旧键
+                if (!json.has("manga_root_id")) {
+                    try {
+                        JSONArray arr = new JSONArray(v);
+                        if (arr.length() > 0) {
+                            JSONObject first = arr.getJSONObject(0);
+                            editor.putString("manga_root_id",
+                                    first.optString("id"));
+                            editor.putString("manga_root_name",
+                                    first.optString("path"));
+                        } else {
+                            editor.remove("manga_root_id");
+                            editor.remove("manga_root_name");
+                        }
+                    } catch (org.json.JSONException ignored) {
+                    }
+                }
             } else if (key.equals("manga_root_id")
                     || key.equals("manga_root_name")
                     || key.equals("novel_root_id")
-                    || key.equals("novel_root_name")) {
+                    || key.equals("novel_root_name")
+                    || key.equals("cloud_audio_root_id")
+                    || key.equals("cloud_audio_root_path")
+                    || key.equals("novel_cover_root_id")
+                    || key.equals("novel_cover_root_path")) {
                 String v = json.optString(key, null);
                 if (v == null || v.isEmpty() || v.length() > 512) {
                     throw badValue(key);
@@ -467,13 +662,22 @@ public class Backup {
                 int v = requireInt(json, key);
                 if (v < 0 || v > 2) throw badValue(key);
                 editor.putInt(key, v);
+            } else if (key.equals("novel_sort_mode")) {
+                String v = json.optString(key, null);
+                if (!"title".equals(v) && !"recent".equals(v)) {
+                    throw badValue(key);
+                }
+                editor.putString(key, v);
             } else if (key.equals("novel_cover_seed")) {
                 editor.putInt(key, requireInt(json, key));
             } else if (key.equals("novel_font_size")) {
                 float v = requireFloat(json, key);
                 if (v < 12f || v > 32f) throw badValue(key);
                 editor.putFloat(key, v);
-            } else if (key.equals("subtitle_locked")) {
+            } else if (key.equals("subtitle_locked")
+                    || key.equals("manga_sort_recent")) {
+                // 旧备份没有 manga_sort_recent 时不进这里，
+                // 现有值原样保留，不报错不清值
                 Object v = json.opt(key);
                 if (!(v instanceof Boolean)) throw badValue(key);
                 editor.putBoolean(key, (Boolean) v);
@@ -531,6 +735,10 @@ public class Backup {
             return isSha1Name(
                     name.substring("highlights/".length()), ".jpg");
         }
+        if (name.startsWith("manga-highlights/")) {
+            return isSha1Name(
+                    name.substring("manga-highlights/".length()), ".jpg");
+        }
         return false;
     }
 
@@ -569,6 +777,9 @@ public class Backup {
 
     private static String entryPrefix(File dir, String suffix) {
         if ("highlights".equals(dir.getName())) return "highlights/";
+        if ("manga-highlights".equals(dir.getName())) {
+            return "manga-highlights/";
+        }
         return suffix.equals(".jpg") ? "posters/" : "subtitles/";
     }
 

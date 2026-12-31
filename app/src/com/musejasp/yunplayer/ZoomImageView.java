@@ -2,6 +2,7 @@ package com.musejasp.yunplayer;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.drawable.Drawable;
 import android.graphics.Matrix;
 import android.graphics.PointF;
 import android.graphics.RectF;
@@ -90,6 +91,13 @@ public class ZoomImageView extends ImageView {
     @Override
     public void setImageBitmap(Bitmap bitmap) {
         super.setImageBitmap(bitmap);
+        resetZoom();
+    }
+
+    /** 动图 drawable 上屏同样按内在尺寸适配并还原缩放。 */
+    @Override
+    public void setImageDrawable(Drawable drawable) {
+        super.setImageDrawable(drawable);
         resetZoom();
     }
 

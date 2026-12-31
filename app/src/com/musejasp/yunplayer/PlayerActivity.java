@@ -750,7 +750,7 @@ public class PlayerActivity extends Activity implements TextureView.SurfaceTextu
                                 + "「无限制」，否则息屏久了系统可能杀掉"
                                 + "后台播放：手机设置 → 应用设置 → "
                                 + "应用管理 → 云盘影院 → 省电策略 → "
-                                + "无限制。小说朗读同理。")
+                                + "无限制。小说听书同理。")
                         .setPositiveButton("知道了", null)
                         .setNegativeButton("去应用设置", (d, w) -> {
                             try {

@@ -10,6 +10,7 @@ import android.widget.FrameLayout;
 /**
  * 包住条漫列表的双指缩放层：双指捏合整体放大/缩小，
  * 放大后单指拖动平移，双击还原。未放大时触摸原样交给列表滚动。
+ * 单点（确认不是双击/滑动/双指后）回调上层切换顶/底栏。
  */
 public class PinchZoomLayout extends FrameLayout {
     private float scale = 1f;
@@ -26,6 +27,11 @@ public class PinchZoomLayout extends FrameLayout {
     private boolean doubleTapReset = false;
     private final ScaleGestureDetector scaleDetector;
     private final GestureDetector gestureDetector;
+    private Runnable singleTapListener;
+
+    public void setOnSingleTapListener(Runnable listener) {
+        singleTapListener = listener;
+    }
 
     public PinchZoomLayout(Context context) {
         super(context);
@@ -50,6 +56,16 @@ public class PinchZoomLayout extends FrameLayout {
                 });
         gestureDetector = new GestureDetector(context,
                 new GestureDetector.SimpleOnGestureListener() {
+                    @Override
+                    public boolean onSingleTapConfirmed(MotionEvent e) {
+                        // 已确认不是双击：单点切换顶/底栏。
+                        // 滑动/双指/平移不会走到这里。
+                        if (singleTapListener != null) {
+                            singleTapListener.run();
+                        }
+                        return true;
+                    }
+
                     @Override
                     public boolean onDoubleTap(MotionEvent e) {
                         if (scale > 1.01f) {
