@@ -2,7 +2,7 @@
 # 云盘影院构建：纯 Java + 安卓框架 API，手动 aapt2/javac/d8 打包。
 # 需要 JDK 17 与 Android SDK 34。可用环境变量：
 #   JAVA_HOME / ANDROID_HOME       工具链位置（默认尝试 ./toolchain/ 下的布局）
-#   VERSION_CODE / VERSION_NAME    版本（默认 100 / 0.100.0）
+#   VERSION_CODE / VERSION_NAME    版本（默认 104 / 0.104.0）
 #   SIGNING_STORE_PASS             keystore 密码
 #   SIGNING_KEY_ALIAS / SIGNING_KEY_PASS  密钥别名/密码（默认 yidongyunpan-cinema / 同 store 密码）
 set -euo pipefail
@@ -15,8 +15,8 @@ BT="$ANDROID_HOME/build-tools/34.0.0"
 PLATFORM="$ANDROID_HOME/platforms/android-34/android.jar"
 APP="$PWD/app"
 OUT="$PWD/build"
-VERSION_CODE="${VERSION_CODE:-100}"
-VERSION_NAME="${VERSION_NAME:-0.100.0}"
+VERSION_CODE="${VERSION_CODE:-104}"
+VERSION_NAME="${VERSION_NAME:-0.104.0}"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen" dist
 
 if [ ! -f thirdparty/commons-compress.jar ] \

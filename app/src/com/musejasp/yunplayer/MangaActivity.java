@@ -180,6 +180,9 @@ public class MangaActivity extends PageController {
     private boolean pageMode;
     private ListView readerList;
     private BaseAdapter readerAdapter;
+    /** 条漫缩放层（buildReader 时重建）：跳转重置缩放、算屏中心
+     *  页都要读它的缩放/平移状态。 */
+    private PinchZoomLayout readerZoom;
     private ZoomImageView pageImage;
     private FrameLayout readerRoot;
     private TextView pageLabel;
@@ -201,6 +204,8 @@ public class MangaActivity extends PageController {
     private String pendingResumePageId;
     /** 用户已手动翻/滚过：补齐后不再自动跳到第一页。 */
     private boolean readerUserMoved = false;
+    /** 放大平移交还列表滚动后的页码同步是否已排队（防每帧重复 post）。 */
+    private boolean zoomScrollSyncPosted = false;
     private boolean readerFreshOpen = false;
     private int readerScrollState = AbsListView.OnScrollListener
             .SCROLL_STATE_IDLE;
@@ -1060,8 +1065,8 @@ public class MangaActivity extends PageController {
                 new LinkedHashMap<>();
         for (YunClient.Entry folder : folders) {
             // 严格按文件名前 3 个字符分组，不做任何清洗：
-            // 《示例漫画》各章前3字都是「《示例」，
-            // 「示例外传」前3字是「示例外」，不会并到一起。
+            // 《我的性感妈妈》各章前3字都是「《我的」，
+            // 「我的性奴老板」前3字是「我的性」，不会并到一起。
             String name = folder.name;
             String key = name.length() > 3 ? name.substring(0, 3) : name;
             groups.computeIfAbsent(key, k -> new ArrayList<>()).add(folder);
@@ -2143,6 +2148,10 @@ public class MangaActivity extends PageController {
     }
 
     private void buildReader(String title) {
+        // 新列表不在滚动：清掉旧列表可能残留的 FLING 状态，
+        // 免得放大按下时误停一个根本没在滚的列表。
+        readerScrollState = AbsListView.OnScrollListener
+                .SCROLL_STATE_IDLE;
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         readerRoot = root;
@@ -2196,10 +2205,57 @@ public class MangaActivity extends PageController {
             }
         });
         PinchZoomLayout pinchZoom = new PinchZoomLayout(this);
+        readerZoom = pinchZoom;
+        // 放大状态按下停惯性用：列表真实滚动状态（交还 fling 时
+        // OnScrollListener 会报 FLING，停下报 IDLE）。
+        pinchZoom.setListFlingingSupplier(() ->
+                readerScrollState
+                        == AbsListView.OnScrollListener.SCROLL_STATE_FLING);
         // 条漫单点切换顶/底栏（双击还原、双指缩放、滑动都不触发，
         // 由 PinchZoomLayout 的 onSingleTapConfirmed 区分）
         pinchZoom.setOnSingleTapListener(() -> {
             if (!pageMode && screen == Screen.READER) toggleBars();
+        });
+        // 开始捏合/屏内平移即算用户已动过：页表未补齐时补齐后
+        // 不再自动跳走；同时隐藏顶/底栏（与列表滚动口径一致，
+        // 不让栏盖着内容等 3 秒计时）。
+        pinchZoom.setOnZoomInteractListener(() -> {
+            readerUserMoved = true;
+            pendingResumePage = -1;
+            pendingResumePageId = null;
+            hideBars();
+        });
+        // 捏合/平移结束：列表没滚过就没有 onScroll 存进度，
+        // 按屏上正在看的页落盘（saveProgressNow 取屏中心页）。
+        pinchZoom.setOnZoomInteractEndListener(() -> {
+            if (!pageMode && screen == Screen.READER) {
+                saveProgressNow();
+            }
+        });
+        // 放大平移到边界后交还列表滚动：等同用户手动滚动——
+        // 取消待恢复定位、隐藏顶/底栏，布局后同步当前页/进度。
+        // scrollListBy 不保证触发 onScroll，这里自己补一次同步。
+        pinchZoom.setOnPanScrollListener(() -> {
+            readerUserMoved = true;
+            pendingResumePage = -1;
+            pendingResumePageId = null;
+            hideBars();
+            if (zoomScrollSyncPosted || readerList == null) return;
+            zoomScrollSyncPosted = true;
+            ListView listAtPost = readerList;
+            listAtPost.post(() -> {
+                zoomScrollSyncPosted = false;
+                if (pageMode || readerList != listAtPost
+                        || pages.isEmpty()) {
+                    return;
+                }
+                int first = readerList.getFirstVisiblePosition();
+                if (first >= 0 && first < pages.size()
+                        && first != currentPage) {
+                    currentPage = first;
+                    onPageChanged();
+                }
+            });
         });
         pinchZoom.addView(readerList, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2232,7 +2288,9 @@ public class MangaActivity extends PageController {
         topBar.addView(titleView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         markBtn = smallButton("✦ 标记");
-        markBtn.setOnClickListener(v -> toggleMark(currentPage));
+        // 放大贴下边界时 currentPage 是被裁掉的首行，标记要落在
+        // 屏上正在看的页（屏中心页），未放大时即 currentPage。
+        markBtn.setOnClickListener(v -> toggleMark(screenCenterPage()));
         topBar.addView(markBtn);
         Button highlightsBtn = smallButton("精彩");
         highlightsBtn.setOnClickListener(v -> showComicHighlights());
@@ -2248,11 +2306,15 @@ public class MangaActivity extends PageController {
         modeLp.leftMargin = dp(8);
         mode.setLayoutParams(modeLp);
         mode.setOnClickListener(v -> {
+            // 条漫放大切单页：落到屏上正在看的页（屏中心），
+            // 不是被裁掉的首行；须在翻 pageMode 前取
+            // （screenCenterPage 按条漫口径算）。
+            int target = pageMode ? currentPage : screenCenterPage();
             pageMode = !pageMode;
             prefs().edit().putInt("manga_mode", pageMode ? 1 : 0).apply();
             mode.setText(pageMode ? "条漫模式" : "单页模式");
             applyReaderMode();
-            jumpToPage(currentPage);
+            jumpToPage(target);
         });
         topBar.addView(mode);
         readerBars.addView(topBar);
@@ -2567,6 +2629,14 @@ public class MangaActivity extends PageController {
     }
 
     private void setupPageGestures() {
+        // 单页开始捏合/放大平移同样算用户已动过并隐栏：页表未
+        // 补齐时立刻放大看，补齐后不能被自动定位跳走。
+        pageImage.setOnZoomInteractListener(() -> {
+            readerUserMoved = true;
+            pendingResumePage = -1;
+            pendingResumePageId = null;
+            hideBars();
+        });
         pageImage.setListener(new ZoomImageView.Listener() {
             @Override
             public void onTap(float xFraction, float yFraction) {
@@ -2603,6 +2673,9 @@ public class MangaActivity extends PageController {
         if (readerBars == null) return;
         barsVisible = true;
         readerBars.setVisibility(View.VISIBLE);
+        // 栏呼出时按屏上正在看的页刷新标记状态：放大平移期间
+        // currentPage 不变，按钮状态可能还停在平移前的页。
+        refreshMarkButtons();
         scheduleHideBars();
     }
 
@@ -2622,10 +2695,48 @@ public class MangaActivity extends PageController {
         else showBars();
     }
 
+    /**
+     * 屏上正在看的页：条漫放大时 currentPage 是列表首行，贴下
+     * 边界时首行已被裁到屏外，屏中心落在后面 1-2 页，标记/存
+     * 进度要落到屏中心这页。未放大/单页时即 currentPage，不改
+     * 标签/滑杆的首行语义。按缩放变换把屏中心换算回列表坐标，
+     * 落在哪个可见行就是哪页；算不出（未布局）退回 currentPage。
+     */
+    private int screenCenterPage() {
+        if (pageMode || readerZoom == null || !readerZoom.isZoomed()
+                || readerList == null || pages.isEmpty()
+                || readerZoom.getHeight() <= 0
+                || readerList.getChildCount() == 0) {
+            return currentPage;
+        }
+        float scale = readerZoom.zoomScale();
+        if (scale <= 0f) return currentPage;
+        float listY = (readerZoom.getHeight() / 2f
+                - readerZoom.zoomTranslateY()) / scale;
+        int first = readerList.getFirstVisiblePosition();
+        int found = first + readerList.getChildCount() - 1;
+        for (int i = 0; i < readerList.getChildCount(); i++) {
+            View child = readerList.getChildAt(i);
+            if (listY < child.getBottom()) {
+                found = first + i;
+                break;
+            }
+        }
+        return Math.max(0, Math.min(found, pages.size() - 1));
+    }
+
     private void jumpToPage(int page) {
         if (pages.isEmpty()) return;
         currentPage = Math.max(0, Math.min(page, pages.size() - 1));
+        // 跳转（滑杆/精彩画面/切模式/补齐自动定位/换章重建）先
+        // 重置缩放平移再定位：放大贴下边界时只 setSelection 会把
+        // 目标页页首裁在屏外、标签与屏上对不上。补齐自动定位走
+        // 这里时用户还没动过（捏合/平移已置 readerUserMoved，
+        // 自动定位不会发生），重置是空操作，不误伤恢复进度；
+        // 批次锚定不走这里，放大阅读中补页不重置缩放。
+        if (readerZoom != null) readerZoom.resetZoom();
         if (pageMode) {
+            if (pageImage != null) pageImage.resetZoom();
             showSinglePage();
         } else if (readerList != null) {
             readerList.setSelection(currentPage);
@@ -2706,9 +2817,16 @@ public class MangaActivity extends PageController {
                 total = Math.max(total, parseInt(old[2]));
             }
         }
-        String value = chapterId + "|" + currentPage + "|" + total
+        // 放大时存屏上正在看的页（屏中心），不是被裁掉的首行；
+        // 跳转路径已先重置缩放，这里取到的就是跳转目标页，
+        // 不会把目标存成跳转前的旧页。
+        int savePage = screenCenterPage();
+        if (savePage < 0 || savePage >= pages.size()) {
+            savePage = currentPage;
+        }
+        String value = chapterId + "|" + savePage + "|" + total
                 + "|" + System.currentTimeMillis()
-                + "|" + pages.get(currentPage).fileId;
+                + "|" + pages.get(savePage).fileId;
         android.content.SharedPreferences.Editor editor = prefs().edit()
                 .putString(progressKey(comicId), value);
         // 每章单独存一份，章节卡片才能分别显示该章百分比
@@ -2764,11 +2882,13 @@ public class MangaActivity extends PageController {
         String comicId = readerComicId != null ? readerComicId
                 : currentComic == null ? null : currentComic.fileId;
         if (comicId == null || pages.isEmpty()) return;
-        if (markBtn != null && currentPage >= 0
-                && currentPage < pages.size()) {
+        // 按钮状态与点击标记同一口径：放大时看屏中心页
+        int markPage = screenCenterPage();
+        if (markBtn != null && markPage >= 0
+                && markPage < pages.size()) {
             boolean marked = MangaHighlights.isMarked(this,
                     comicId, currentChapterId(),
-                    pages.get(currentPage).fileId);
+                    pages.get(markPage).fileId);
             markBtn.setText(marked ? "✦ 已标记" : "✦ 标记");
             markBtn.setTextColor(marked ? Ui.ACCENT : Ui.TEXT);
         }
@@ -2930,7 +3050,10 @@ public class MangaActivity extends PageController {
         if (!pageMode && readerList != null && !pages.isEmpty()) {
             int first = readerList.getFirstVisiblePosition();
             if (first >= 0 && first < pages.size()) {
-                currentPage = first;
+                // 放大退出：进度落屏上正在看的页，不落被裁的首行
+                currentPage = readerZoom != null
+                        && readerZoom.isZoomed()
+                        ? screenCenterPage() : first;
                 readerUserMoved = true;
                 pendingResumePage = -1;
                 pendingResumePageId = null;
